@@ -4,6 +4,7 @@
 
 #include <low_latency/low_latency_tech/low_latency_tech.h>
 #include <Config.h>
+#include <plugins/ExternalFrameGeneration.h>
 
 enum class InputMarkerMode
 {
@@ -164,11 +165,16 @@ class InputCommon
 
     // Called on every present: Force State and OptiScaler's FPS limit for the active output. The Reflex output is
     // limited through the Reflex hooks.
-    static void update();
+    static void update(ExternalFrameGenerationActivity externalFg = {});
 
     // Vulkan outputs work on the game's device, they go before it
     static void vk_device_destroyed(void* device);
     static bool can_limit_fps() { return limits_fps; }
+    // True when Anti-Lag 2 is the active enabled output and its sleep pacing is confirmed paused while external FG
+    // generates (or while a failed driver restore is retrying).
+    static bool is_antilag2_pacing_suspended();
+    static AntiLag2PacingState antilag2_pacing_state();
+    static AntiLag2PacingCounters antilag2_pacing_counters();
 
     // OptiScaler's own frame generation presenter (FSR-FG, XeFG) gives the Reflex output the async calls DLSSG makes,
     // with XeFG AntiLag 2 also gets the out of band presents

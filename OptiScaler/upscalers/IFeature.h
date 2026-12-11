@@ -185,6 +185,14 @@ class IFeature
     std::string ShortName() const { return _customName.empty() ? UpscalerShortName(GetUpscalerType()) : _customName; };
     const std::string& CustomName() const { return _customName; }
     void SetCustomName(const std::string& name) { _customName = name; }
+    // A custom upscaler's own name for the running version, empty when it goes by Name() / ShortName()
+    virtual std::string DisplayName() { return {}; }
+    // ShortName(), or the custom upscaler's own name when it has one
+    std::string ShownShortName()
+    {
+        auto name = DisplayName();
+        return name.empty() ? ShortName() : name;
+    }
     virtual std::optional<double> ReadUpscalerTime(void* commandQueue) { return std::nullopt; }
     virtual void ReadDetailedGpuTimes(void* commandQueue, std::vector<DetailedGpuTime>& detailedGpuTimes) {};
 

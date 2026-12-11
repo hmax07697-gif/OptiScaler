@@ -107,6 +107,14 @@ std::mutex optionalInputIntegrationMutex;
 
 void UpdateOptionalInputIntegrations()
 {
+    static std::atomic<ULONGLONG> lastCheckMs { 0 };
+    const ULONGLONG nowMs = GetTickCount64();
+    ULONGLONG prevMs = lastCheckMs.load(std::memory_order_relaxed);
+    if (prevMs != 0 && nowMs >= prevMs && (nowMs - prevMs) < 500)
+        return;
+    if (!lastCheckMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_relaxed))
+        return;
+
     std::scoped_lock integrationLock(optionalInputIntegrationMutex);
 
     {

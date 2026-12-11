@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include <plugins/PluginApi.h>
+
 #include "Config.h"
 
 #include "Util.h"
@@ -2294,6 +2296,9 @@ bool Config::FGFollowsGame() const { return !FGEnabled.has_value() && FGCanFollo
 
 bool Config::IsFGEnabled() const
 {
+    if (PluginApi::HasExternalFrameGeneration())
+        return false;
+
     // Force DMFG overrides the FG mode
     if (FGDLSSGForceDMFG.value_or_default() && State::Instance().activeFgOutput == FGOutput::DLSSG)
         return true;

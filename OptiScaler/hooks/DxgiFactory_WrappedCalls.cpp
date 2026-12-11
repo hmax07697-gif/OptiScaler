@@ -7,6 +7,7 @@
 #include "D3D12_Hooks.h"
 
 #include <Config.h>
+#include <plugins/PluginApi.h>
 #include <spoofing/Dxgi_Spoofing.h>
 
 #include <misc/HiddenWindow.h>
@@ -34,6 +35,8 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChain(IDXGIFactory* realFactory, Wrap
                                                  IUnknown* pDevice, const DXGI_SWAP_CHAIN_DESC* pDesc,
                                                  IDXGISwapChain** ppSwapChain)
 {
+    PluginApi::NoteSwapChainCreation();
+
     *ppSwapChain = nullptr;
 
     DXGI_SWAP_CHAIN_DESC localDesc = {};
@@ -415,6 +418,8 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
                                                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
                                                         IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain)
 {
+    PluginApi::NoteSwapChainCreation();
+
     *ppSwapChain = nullptr;
 
     DXGI_SWAP_CHAIN_DESC1 localDesc = {};
@@ -851,6 +856,8 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForCoreWindow(IDXGIFactory2* rea
                                                               IDXGIOutput* pRestrictToOutput,
                                                               IDXGISwapChain1** ppSwapChain)
 {
+    PluginApi::NoteSwapChainCreation();
+
     if (State::Instance().vulkanCreatingSC)
     {
         LOG_WARN("Vulkan is creating swapchain!");

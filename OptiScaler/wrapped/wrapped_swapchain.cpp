@@ -3,6 +3,7 @@
 
 #include <Util.h>
 #include <Config.h>
+#include <plugins/PluginApi.h>
 
 #include <nvapi/fakenvapi.h>
 #include <hooks/Reflex_Hooks.h>
@@ -343,12 +344,28 @@ void ReportD3D12LiveObjects(ID3D12Device* device)
 #endif
 #endif
 
+template <typename CopyShadowFn>
 static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
-                            bool isCurrent)
+                            bool isCurrent, ExternalFrameGenerationActivity externalFg,
+                            ID3D12Resource* const* shadowBuffers, UINT shadowBufferCount,
+                            CopyShadowFn&& copyShadowFallback)
 {
     if (State::Instance().isShuttingDown)
     {
+        if (shadowBufferCount > 0 && pDevice != nullptr)
+        {
+            ID3D12CommandQueue* shutdownCq = nullptr;
+            if (pDevice->QueryInterface(IID_PPV_ARGS(&shutdownCq)) == S_OK && shutdownCq != nullptr)
+            {
+                ID3D12CommandQueue* realShutdownCq = nullptr;
+                if (Util::CheckForRealObject(__FUNCTION__, shutdownCq, (IUnknown**) &realShutdownCq))
+                    copyShadowFallback(pSwapChain, realShutdownCq);
+                else
+                    copyShadowFallback(pSwapChain, shutdownCq);
+                shutdownCq->Release();
+            }
+        }
         if (pPresentParameters == nullptr)
             return pSwapChain->Present(SyncInterval, Flags);
         else
@@ -456,14 +473,15 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     auto fg = State::Instance().currentFG;
     if (willPresent && fg != nullptr)
-        ReflexHooks::update(fg->IsActive(), false);
+        ReflexHooks::update(fg->IsActive(), false, externalFg);
     else
-        ReflexHooks::update(false, false);
+        ReflexHooks::update(false, false, externalFg);
 
-    InputCommon::update();
+    InputCommon::update(externalFg);
 
-    // Upscaler GPU time computation
-    if (willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
+    // External FG presents on its own queue and thread. Leave the game's upscaler queries alone while an external
+    // plugin owns FG, even across real-only / waiting transitions.
+    if (!PluginApi::HasExternalFrameGeneration() && willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
     {
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
         {
@@ -518,7 +536,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     }
 
     // Fallback when FGPresent is not hooked for V-sync
-    if (willPresent && Config::Instance()->ForceVsync.has_value())
+    if (willPresent && Config::Instance()->ForceVsync.has_value() && !PluginApi::HasExternalFrameGeneration())
     {
         LOG_DEBUG("ForceVsync: {}, VsyncInterval: {}, SCAllowTearing: {}, realExclusiveFullscreen: {}",
                   Config::Instance()->ForceVsync.value(), Config::Instance()->VsyncInterval.value_or_default(),
@@ -562,16 +580,23 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Tick feature to let it know if it's frozen
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
         {
-            if (auto currentFg = State::Instance().currentFG; currentFg != nullptr)
+            if (externalFg.generating)
+                currentFeature->TickFrozenCheck(externalFg.PresentsPerBase());
+            else if (auto currentFg = State::Instance().currentFG; currentFg != nullptr)
                 currentFeature->TickFrozenCheck(std::max(currentFg->GetInterpolatedFrameCount(), 1u));
             else
                 currentFeature->TickFrozenCheck();
         }
 
-        // Draw overlay
-        MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
+        // Draw overlay (when shadow buffers are active, MenuOverlayDx renders onto shadow[bbi] and atomically
+        // copies the composited image to the real swapchain back buffer in the same command list).
+        const bool copiedShadow = MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice,
+                                                         hWnd, isUWP, shadowBuffers, shadowBufferCount);
+        if (shadowBufferCount > 0 && !copiedShadow && cq != nullptr)
+            copyShadowFallback(pSwapChain, cq);
 
-        if (State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG)
+        if (!externalFg.generating &&
+            (State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG))
         {
             auto fgIsActive = fg != nullptr && fg->IsActive() && !fg->IsPaused();
             InputAntiLag2::injectAl2Context(pSwapChain, fgIsActive);
@@ -749,10 +774,228 @@ WrappedIDXGISwapChain4::WrappedIDXGISwapChain4(IDXGISwapChain* real, IUnknown* p
 
     CheckForHdrOutput();
 
+    EnsureShadowBuffers();
+
     LOG_INFO("{} created, real: {:X}, refCount: {}", _id, (UINT64) real, refCount);
 }
 
-WrappedIDXGISwapChain4::~WrappedIDXGISwapChain4() {}
+WrappedIDXGISwapChain4::~WrappedIDXGISwapChain4() { ReleaseShadowBuffers(); }
+
+bool WrappedIDXGISwapChain4::EnsureShadowBuffers()
+{
+    std::lock_guard<std::mutex> lock(_shadowMutex);
+    if (_shadowActive)
+        return true;
+
+    if (!PluginApi::HasExternalFrameGeneration() || _real1 == nullptr || _real3 == nullptr || _device == nullptr)
+        return false;
+
+    DXGI_SWAP_CHAIN_DESC1 sd {};
+    if (FAILED(_real1->GetDesc1(&sd)))
+        return false;
+
+    if ((sd.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && sd.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) ||
+        (sd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || sd.BufferCount == 0 ||
+        sd.BufferCount > kMaxShadowBuffers || sd.SampleDesc.Count != 1)
+    {
+        return false;
+    }
+
+    ComPtr<ID3D12CommandQueue> cq;
+    if (FAILED(_device->QueryInterface(IID_PPV_ARGS(&cq))) || !cq)
+        return false;
+
+    ID3D12CommandQueue* realCq = cq.Get();
+    IUnknown* unwrapped = nullptr;
+    if (Util::CheckForRealObject(__FUNCTION__, cq.Get(), &unwrapped) && unwrapped != nullptr)
+        realCq = static_cast<ID3D12CommandQueue*>(unwrapped);
+
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(realCq->GetDevice(IID_PPV_ARGS(&dev))) || !dev)
+        return false;
+
+    std::vector<ComPtr<ID3D12Resource>> created;
+    created.reserve(sd.BufferCount);
+
+    D3D12_HEAP_PROPERTIES heapProps {};
+    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heapProps.CreationNodeMask = 1;
+    heapProps.VisibleNodeMask = 1;
+
+    ScopedSkipHeapCapture skipHeapCapture {};
+
+    for (UINT i = 0; i < sd.BufferCount; ++i)
+    {
+        ComPtr<ID3D12Resource> realBb;
+        if (FAILED(_real->GetBuffer(i, IID_PPV_ARGS(&realBb))) || !realBb)
+            return false;
+
+        D3D12_RESOURCE_DESC rd = realBb->GetDesc();
+        rd.Alignment = 0;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = (rd.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+
+        ComPtr<ID3D12Resource> shadow;
+        HRESULT hr = dev->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                  nullptr, IID_PPV_ARGS(&shadow));
+        if (FAILED(hr) || !shadow)
+        {
+            LOG_WARN("Shadow composition buffer {} creation failed: {:X}", i, (unsigned long) hr);
+            return false;
+        }
+
+        shadow->SetName(L"OptiScaler_ShadowBackBuffer");
+        created.push_back(std::move(shadow));
+    }
+
+    _shadowBuffers = std::move(created);
+    _shadowActive = true;
+    LOG_INFO("Shadow composition buffers created ({}x{}, format {}, count {})", sd.Width, sd.Height, (UINT) sd.Format,
+             sd.BufferCount);
+    return true;
+}
+
+void WrappedIDXGISwapChain4::ReleaseShadowBuffers()
+{
+    std::lock_guard<std::mutex> lock(_shadowMutex);
+    if (_shadowCopyFence && _shadowCopyFenceEvent != nullptr &&
+        _shadowCopyFence->GetCompletedValue() < _shadowCopyFenceValue)
+    {
+        if (SUCCEEDED(_shadowCopyFence->SetEventOnCompletion(_shadowCopyFenceValue, _shadowCopyFenceEvent)))
+            WaitForSingleObject(_shadowCopyFenceEvent, 2000);
+    }
+
+    _shadowBuffers.clear();
+    _shadowCopyList.Reset();
+    for (UINT i = 0; i < kMaxShadowBuffers; ++i)
+    {
+        _shadowCopyAllocators[i].Reset();
+        _shadowCopyAllocValues[i] = 0;
+    }
+    _shadowCopyFence.Reset();
+    if (_shadowCopyFenceEvent != nullptr)
+    {
+        CloseHandle(_shadowCopyFenceEvent);
+        _shadowCopyFenceEvent = nullptr;
+    }
+    _shadowCopyFenceValue = 0;
+    _shadowCopyRing = 0;
+    _shadowActive = false;
+}
+
+UINT WrappedIDXGISwapChain4::SnapshotShadowBuffers(ID3D12Resource** outBuffers, UINT maxBuffers)
+{
+    std::lock_guard<std::mutex> lock(_shadowMutex);
+    if (!_shadowActive || _shadowBuffers.empty())
+        return 0;
+
+    const UINT count = static_cast<UINT>(std::min<size_t>(_shadowBuffers.size(), maxBuffers));
+    for (UINT i = 0; i < count; ++i)
+        outBuffers[i] = _shadowBuffers[i].Get();
+    return count;
+}
+
+bool WrappedIDXGISwapChain4::CopyShadowToRealBackBuffer(IDXGISwapChain* pSwapChain, ID3D12CommandQueue* queue)
+{
+    if (pSwapChain == nullptr || queue == nullptr)
+        return false;
+
+    ComPtr<IDXGISwapChain3> sc3;
+    if (FAILED(pSwapChain->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3)
+        return false;
+
+    const UINT bbi = sc3->GetCurrentBackBufferIndex();
+    ComPtr<ID3D12Resource> shadow;
+    {
+        std::lock_guard<std::mutex> lock(_shadowMutex);
+        if (!_shadowActive || bbi >= _shadowBuffers.size() || !_shadowBuffers[bbi])
+            return false;
+        shadow = _shadowBuffers[bbi];
+    }
+
+    ComPtr<ID3D12Resource> realBb;
+    if (FAILED(pSwapChain->GetBuffer(bbi, IID_PPV_ARGS(&realBb))) || !realBb)
+        return false;
+
+    ScopedSkipHeapCapture skipHeapCapture {};
+
+    if (!_shadowCopyList)
+    {
+        ComPtr<ID3D12Device> dev;
+        if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev))) || !dev)
+            return false;
+
+        for (UINT i = 0; i < kMaxShadowBuffers; ++i)
+        {
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                   IID_PPV_ARGS(&_shadowCopyAllocators[i]))))
+                return false;
+        }
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _shadowCopyAllocators[0].Get(), nullptr,
+                                          IID_PPV_ARGS(&_shadowCopyList))) ||
+            FAILED(_shadowCopyList->Close()))
+        {
+            _shadowCopyList.Reset();
+            return false;
+        }
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&_shadowCopyFence))))
+        {
+            _shadowCopyList.Reset();
+            return false;
+        }
+        _shadowCopyFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        if (_shadowCopyFenceEvent == nullptr)
+        {
+            _shadowCopyList.Reset();
+            _shadowCopyFence.Reset();
+            return false;
+        }
+        _shadowCopyFenceValue = 0;
+        _shadowCopyRing = 0;
+        memset(_shadowCopyAllocValues, 0, sizeof(_shadowCopyAllocValues));
+    }
+
+    const UINT slot = _shadowCopyRing;
+    const UINT64 waitVal = _shadowCopyAllocValues[slot];
+    if (_shadowCopyFence->GetCompletedValue() < waitVal)
+    {
+        if (FAILED(_shadowCopyFence->SetEventOnCompletion(waitVal, _shadowCopyFenceEvent)) ||
+            WaitForSingleObject(_shadowCopyFenceEvent, 2000) != WAIT_OBJECT_0)
+            return false;
+    }
+
+    if (FAILED(_shadowCopyAllocators[slot]->Reset()) ||
+        FAILED(_shadowCopyList->Reset(_shadowCopyAllocators[slot].Get(), nullptr)))
+        return false;
+
+    D3D12_RESOURCE_BARRIER pre[2] = {};
+    pre[0].Type = pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[0].Transition = { shadow.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_COPY_SOURCE };
+    pre[1].Transition = { realBb.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT,
+                          D3D12_RESOURCE_STATE_COPY_DEST };
+    _shadowCopyList->ResourceBarrier(2, pre);
+
+    _shadowCopyList->CopyResource(realBb.Get(), shadow.Get());
+
+    D3D12_RESOURCE_BARRIER post[2] = {};
+    post[0].Type = post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    post[0].Transition = { shadow.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                           D3D12_RESOURCE_STATE_COMMON };
+    post[1].Transition = { realBb.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                           D3D12_RESOURCE_STATE_PRESENT };
+    _shadowCopyList->ResourceBarrier(2, post);
+
+    if (FAILED(_shadowCopyList->Close()))
+        return false;
+
+    ID3D12CommandList* lists[] = { _shadowCopyList.Get() };
+    queue->ExecuteCommandLists(1, lists);
+    if (SUCCEEDED(queue->Signal(_shadowCopyFence.Get(), ++_shadowCopyFenceValue)))
+        _shadowCopyAllocValues[slot] = _shadowCopyFenceValue;
+    _shadowCopyRing = (slot + 1) % kMaxShadowBuffers;
+    return true;
+}
 
 //
 HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::QueryInterface(REFIID riid, void** ppvObject)
@@ -887,6 +1130,8 @@ ULONG STDMETHODCALLTYPE WrappedIDXGISwapChain4::Release()
                 MenuOverlayDx::CleanupRenderTarget(true, _handle);
             }
 
+            ReleaseShadowBuffers();
+
             if (State::Instance().currentSwapchain == this)
                 State::Instance().currentSwapchain = nullptr;
 
@@ -989,12 +1234,19 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
+        ID3D12Resource* shadowPtrs[kMaxShadowBuffers] = {};
+        const UINT shadowCount = SnapshotShadowBuffers(shadowPtrs, kMaxShadowBuffers);
+        const auto externalFg = PluginApi::ExternalFrameGeneration();
         auto isCurrent = IsCurrentSwapchain(this) || State::Instance().currentSwapchain == nullptr;
-        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, isCurrent);
+        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, isCurrent, externalFg,
+                              shadowPtrs, shadowCount,
+                              [this](IDXGISwapChain* sc, ID3D12CommandQueue* q)
+                              { this->CopyShadowToRealBackBuffer(sc, q); });
 
         // When Reflex can't be used to limit, sleep in present
-        // DXVK's DXGI presents through Vulkan where the limiter already sleeps
-        if (isCurrent && !State::Instance().reflexLimitsFps && State::Instance().activeFgOutput == FGOutput::NoFG &&
+        // DXVK's DXGI presents through Vulkan where the limiter already sleeps, and external FG paces its own output
+        if (isCurrent && !externalFg.generating && !State::Instance().reflexLimitsFps &&
+            State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().dxgiIsDxvk && !InputCommon::can_limit_fps())
             FrameLimit::sleep(false);
     }
@@ -1008,6 +1260,12 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
 
 HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetBuffer(UINT Buffer, REFIID riid, void** ppSurface)
 {
+    EnsureShadowBuffers();
+    {
+        std::lock_guard<std::mutex> lock(_shadowMutex);
+        if (_shadowActive && Buffer < _shadowBuffers.size() && _shadowBuffers[Buffer])
+            return _shadowBuffers[Buffer]->QueryInterface(riid, ppSurface);
+    }
     auto result = _real->GetBuffer(Buffer, riid, ppSurface);
     return result;
 }
@@ -1107,6 +1365,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount
 
     if (HasMenu(this, _handle))
         MenuOverlayDx::CleanupRenderTarget(true, _handle);
+    ReleaseShadowBuffers();
 
     // V-Sync override creates flip model with ALLOW_TEARING, game's resize params must follow it
     if (Config::Instance()->OverrideVsync.value_or_default())
@@ -1252,6 +1511,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount
 
     CheckForHdrOutput();
 
+    if (result == S_OK)
+        EnsureShadowBuffers();
+
     return result;
 }
 
@@ -1307,12 +1569,19 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
+        ID3D12Resource* shadowPtrs[kMaxShadowBuffers] = {};
+        const UINT shadowCount = SnapshotShadowBuffers(shadowPtrs, kMaxShadowBuffers);
+        const auto externalFg = PluginApi::ExternalFrameGeneration();
         auto isCurrent = IsCurrentSwapchain(this) || State::Instance().currentSwapchain == nullptr;
-        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, isCurrent);
+        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, isCurrent, externalFg,
+                              shadowPtrs, shadowCount,
+                              [this](IDXGISwapChain* sc, ID3D12CommandQueue* q)
+                              { this->CopyShadowToRealBackBuffer(sc, q); });
 
         // When Reflex can't be used to limit, sleep in present
-        // DXVK's DXGI presents through Vulkan where the limiter already sleeps
-        if (isCurrent && !State::Instance().reflexLimitsFps && State::Instance().activeFgOutput == FGOutput::NoFG &&
+        // DXVK's DXGI presents through Vulkan where the limiter already sleeps, and external FG paces its own output
+        if (isCurrent && !externalFg.generating && !State::Instance().reflexLimitsFps &&
+            State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().dxgiIsDxvk && !InputCommon::can_limit_fps())
             FrameLimit::sleep(false);
     }
@@ -1462,6 +1731,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
 
     if (HasMenu(this, _handle))
         MenuOverlayDx::CleanupRenderTarget(true, _handle);
+    ReleaseShadowBuffers();
 
     // V-Sync override creates flip model with ALLOW_TEARING, game's resize params must follow it
     if (Config::Instance()->OverrideVsync.value_or_default())
@@ -1650,6 +1920,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
     }
 
     CheckForHdrOutput();
+
+    if (result == S_OK)
+        EnsureShadowBuffers();
 
     return result;
 }

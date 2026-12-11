@@ -1,5 +1,7 @@
 #pragma once
+#include <atomic>
 #include <d3d12.h>
+#include <plugins/ExternalFrameGeneration.h>
 #include <nvapi/NvApiTypes.h>
 
 #include "Hook_Utils.h"
@@ -13,7 +15,7 @@ class ReflexHooks
     inline static std::atomic<IUnknown*> _lastSleepDev { nullptr };
     inline static uint8_t _FgNumFramesToGenerate = 0;
     inline static uint64_t _lastAsyncMarkerFrameId = 0;
-    inline static uint64_t _updatesWithoutMarker = 0;
+    inline static std::atomic_uint64_t _updatesWithoutMarker = 0;
 
     inline static uint64_t _lastMarkerFrame = 0;
 
@@ -90,7 +92,7 @@ class ReflexHooks
     static void trackAsyncMarker(uint64_t frameId) { _lastAsyncMarkerFrameId = frameId; }
 
     // For updating information about Reflex hooks
-    static void update(bool optiFg_FgState, bool isVulkan);
+    static void update(bool optiFg_FgState, bool isVulkan, ExternalFrameGenerationActivity externalFg = {});
 
     // 0 - disables the fps cap
     static void setFPSLimit(float fps);

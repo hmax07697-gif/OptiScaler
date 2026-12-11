@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include <misc/IdentifyGpu.h>
+#include <plugins/PluginApi.h>
 
 #include "input_common.h"
 #include "input_xell.h"
@@ -1280,7 +1281,7 @@ bool InputCommon::dlssg_types_presents()
 {
     auto fgOutput = State::Instance().activeFgOutput;
 
-    return activeOutput == LowLatencyMode::AntiLag2 && fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
+    return !PluginApi::HasExternalFrameGeneration() && activeOutput == LowLatencyMode::AntiLag2 && fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
            fgOutput != FGOutput::FlipMeter && State::Instance().DlssgDetectedInterpolationCount() > 0;
 }
 
@@ -1408,7 +1409,7 @@ void InputCommon::apply_sleep_mode(LowLatencyTech* tech)
     tech->set_sleep_mode(&sleepMode);
 }
 
-void InputCommon::update()
+void InputCommon::update(ExternalFrameGenerationActivity externalFg)
 {
     auto& state = State::Instance();
     auto current_tech = currently_active_tech.load();
@@ -1429,7 +1430,7 @@ void InputCommon::update()
             activeOutput = LowLatencyMode::None;
         }
 
-        limits_fps = InputXeLL::LimitFps(fpsLimit > 0.0f ? static_cast<uint32_t>(std::round(1'000'000 / fpsLimit)) : 0);
+        limits_fps = InputXeLL::LimitFps(externalFg.BaseIntervalUs(fpsLimit));
         return;
     }
 
@@ -1475,7 +1476,7 @@ void InputCommon::update()
 
     // The output only sleeps while the game's low latency calls drive it
     if (current_tech != nullptr && !state.reflexLimitsFps && activeInput != LowLatencyInput::None &&
-        ++presents_without_input <= 20)
+        ++presents_without_input <= 20 * externalFg.PresentsPerBase())
     {
         auto mode = current_tech->get_mode();
 
@@ -1483,8 +1484,12 @@ void InputCommon::update()
         // Vulkan's Reflex has no hooks to limit through, its sleep mode limits without low latency too. It needs the
         // swapchain though, with FSR-FG's swapchain OptiScaler's own limiter takes over in present.
         // The FPS Limiter is only a limiter, it ignores the game's state but can be force disabled.
-        if (mode == LowLatencyMode::AntiLag2 || mode == LowLatencyMode::XeLL || mode == LowLatencyMode::LatencyFlex ||
-            mode == LowLatencyMode::AntiLagVk)
+        if (mode == LowLatencyMode::AntiLag2)
+        {
+            active = AntiLag2ExternalFgPacingController::CanLimitFps(current_tech->is_enabled(), externalFg.generating);
+        }
+        else if (mode == LowLatencyMode::XeLL || mode == LowLatencyMode::LatencyFlex ||
+                 mode == LowLatencyMode::AntiLagVk)
         {
             active = current_tech->is_enabled();
         }
@@ -1508,7 +1513,7 @@ void InputCommon::update()
 
     if (active && fpsLimit > 0.0f)
     {
-        interval = static_cast<uint32_t>(std::round(1'000'000 / fpsLimit));
+        interval = externalFg.BaseIntervalUs(fpsLimit);
 
         // The limit is for the presented frames, the output limits the game's. XeFG paces through XeLL, which knows
         // about its generated frames. The game's own DLSSG reports its count through the NGX evaluate.
@@ -1530,9 +1535,9 @@ void InputCommon::update()
         // LatencyFleX 2 counts the presents of each game frame and limits the presented frames
         bool lfx2CountsFg = activeOutput == LowLatencyMode::LatencyFlex2;
 
-        if (xefg_paced() || driverCountsFg || driverCountsGameDlssg || lfx2CountsFg)
+        if (externalFg.generating || xefg_paced() || driverCountsFg || driverCountsGameDlssg || lfx2CountsFg)
         {
-            // XeLL already counts XeFG's generated frames, the driver DLSSG's
+            // External FG is already scaled. XeLL counts XeFG frames and the driver counts DLSSG frames.
         }
         else if (fgActive)
         {
@@ -1560,6 +1565,29 @@ void InputCommon::update()
         if (current_tech != nullptr)
             apply_sleep_mode(current_tech.get());
     }
+}
+
+AntiLag2PacingState InputCommon::antilag2_pacing_state()
+{
+    auto current_tech = currently_active_tech.load();
+    if (current_tech == nullptr || current_tech->get_mode() != LowLatencyMode::AntiLag2 || !current_tech->is_enabled())
+        return AntiLag2PacingState::Active;
+
+    return static_cast<AntiLag2*>(current_tech.get())->pacing_state();
+}
+
+bool InputCommon::is_antilag2_pacing_suspended()
+{
+    return antilag2_pacing_state() != AntiLag2PacingState::Active;
+}
+
+AntiLag2PacingCounters InputCommon::antilag2_pacing_counters()
+{
+    auto current_tech = currently_active_tech.load();
+    if (current_tech == nullptr || current_tech->get_mode() != LowLatencyMode::AntiLag2)
+        return {};
+
+    return static_cast<AntiLag2*>(current_tech.get())->pacing_counters();
 }
 
 InputResult InputCommon::mark_present_start(IUnknown* pDevice)

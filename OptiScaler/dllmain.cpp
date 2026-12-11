@@ -277,6 +277,26 @@ static void RegisterLoadedAsi(const std::filesystem::path& path)
     state.loadedAsiPlugins.push_back({ name, version });
 }
 
+static bool CallPrepareAsi(PFN_OptiPluginPrepareASI prepare)
+{
+    __try
+    {
+        prepare();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static void PrepareAsiPlugin(HMODULE module)
+{
+    auto prepare = (PFN_OptiPluginPrepareASI) KernelBaseProxy::GetProcAddress_()(module, OPTI_PLUGIN_PREPARE_ASI_NAME);
+    if (prepare != nullptr && !CallPrepareAsi(prepare))
+        LOG_ERROR("ASI plugin crashed in {}", OPTI_PLUGIN_PREPARE_ASI_NAME);
+}
+
 void LoadAsiPlugins()
 {
     std::filesystem::path pluginPath(Config::Instance()->PluginPath.value_or(L"plugins"));
@@ -319,6 +339,7 @@ void LoadAsiPlugins()
 
                 RegisterLoadedAsi(entry.path());
 
+                PrepareAsiPlugin(hMod);
                 if (init != nullptr)
                     init();
 
@@ -387,6 +408,7 @@ void LoadAsiPlugins()
 
                             RegisterLoadedAsi(entry.path());
 
+                            PrepareAsiPlugin(hMod);
                             if (init != nullptr)
                                 init();
 
@@ -1880,6 +1902,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         // XeFG input to XeFG output runs the game's own XeFG, without OptiScaler's FG pipeline
         if (XeFGInputs::Passthrough())
             State::Instance().activeFgOutput = FGOutput::NoFG;
+
+        // Choose the process's native FG owner before working mode or ASI startup can install hooks.
+        if (State::Instance().activeFgInput != FGInput::NoFG || State::Instance().activeFgOutput != FGOutput::NoFG)
+            PluginApi::ReserveNativeFrameGeneration();
 
         // Init Kernel proxies
         NtdllProxy::Init();

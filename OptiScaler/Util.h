@@ -64,6 +64,10 @@ IUnknown* GetReShadeOriginal(IUnknown* pObject);
 void GetDeviceRemovedReason(ID3D11Device* pDevice);
 void GetDeviceRemovedReason(ID3D12Device* pDevice);
 void EnableD3D12FaultDiagnostics();
+// DRED ([Hotfix] DredDiagnostics=true)
+bool DredRequested();
+void EnableDred();
+void DumpDred(ID3D12Device* pDevice);
 void LoadProxyLibrary(const std::wstring& name, const std::wstring& optiPath, const std::wstring& overridePath,
                       HMODULE* memoryModule, HMODULE* loadedModule);
 

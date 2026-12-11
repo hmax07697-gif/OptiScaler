@@ -6,6 +6,8 @@
 
 #include "dxgi1_6.h"
 #include "d3d12.h"
+#include <mutex>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -103,6 +105,23 @@ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChai
     IUnknown* _device = nullptr;
 
     HWND _handle = nullptr;
+
+    static constexpr UINT kMaxShadowBuffers = 16;
+    std::mutex _shadowMutex;
+    bool _shadowActive = false;
+    std::vector<ComPtr<ID3D12Resource>> _shadowBuffers;
+    ComPtr<ID3D12CommandAllocator> _shadowCopyAllocators[kMaxShadowBuffers];
+    ComPtr<ID3D12GraphicsCommandList> _shadowCopyList;
+    ComPtr<ID3D12Fence> _shadowCopyFence;
+    HANDLE _shadowCopyFenceEvent = nullptr;
+    UINT64 _shadowCopyFenceValue = 0;
+    UINT64 _shadowCopyAllocValues[kMaxShadowBuffers] = {};
+    UINT _shadowCopyRing = 0;
+
+    bool EnsureShadowBuffers();
+    void ReleaseShadowBuffers();
+    UINT SnapshotShadowBuffers(ID3D12Resource** outBuffers, UINT maxBuffers);
+    bool CopyShadowToRealBackBuffer(IDXGISwapChain* pSwapChain, ID3D12CommandQueue* queue);
 
 #ifdef USE_LOCAL_MUTEX
     OwnedMutex _localMutex;

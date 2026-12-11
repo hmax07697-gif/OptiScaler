@@ -38,6 +38,7 @@ static ID3D12CommandQueue* g_pd3dCommandQueue = nullptr;
 static ID3D12GraphicsCommandList* g_pd3dCommandList = nullptr;
 static ID3D12CommandAllocator* g_commandAllocators[NUM_BACK_BUFFERS] = {};
 static ID3D12Resource* g_mainRenderTargetResource[NUM_BACK_BUFFERS] = {};
+static ID3D12Resource* g_shadowCopyTarget[NUM_BACK_BUFFERS] = {};
 static D3D12_CPU_DESCRIPTOR_HANDLE g_mainRenderTargetDescriptor[NUM_BACK_BUFFERS] = {};
 static std::unique_ptr<MenuBlur_Dx12> g_menuBlur;
 
@@ -140,7 +141,8 @@ static bool IsRendererBackend(const char* name)
     return backend != nullptr && strcmp(backend, name) == 0;
 }
 
-static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapChain)
+static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapChain,
+                                   ID3D12Resource* const* shadowBuffers, UINT shadowBufferCount)
 {
     LOG_FUNC();
 
@@ -159,6 +161,8 @@ static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapCh
         return;
     }
 
+    const bool useShadow = (shadowBuffers != nullptr && shadowBufferCount >= sd.BufferCount);
+
     for (UINT i = 0; i < sd.BufferCount; ++i)
     {
         ID3D12Resource* pBackBuffer = nullptr;
@@ -172,16 +176,28 @@ static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapCh
 
         if (pBackBuffer != nullptr)
         {
+            ID3D12Resource* renderTarget = pBackBuffer;
+            if (useShadow && shadowBuffers[i] != nullptr)
+            {
+                g_shadowCopyTarget[i] = pBackBuffer;
+                shadowBuffers[i]->AddRef();
+                renderTarget = shadowBuffers[i];
+            }
+            else
+            {
+                g_shadowCopyTarget[i] = nullptr;
+            }
+
             D3D12_RENDER_TARGET_VIEW_DESC desc = {};
             desc.Format = static_cast<DXGI_FORMAT>(GetCorrectDXGIFormat(sd.BufferDesc.Format));
             desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
 
-            device->CreateRenderTargetView(pBackBuffer, &desc, g_mainRenderTargetDescriptor[i]);
-            g_mainRenderTargetResource[i] = pBackBuffer;
+            device->CreateRenderTargetView(renderTarget, &desc, g_mainRenderTargetDescriptor[i]);
+            g_mainRenderTargetResource[i] = renderTarget;
         }
     }
 
-    LOG_INFO("done!");
+    LOG_INFO("done! (shadow: {})", useShadow);
 }
 
 static void CleanupRenderTargetDx12(bool clearQueue)
@@ -195,6 +211,7 @@ static void CleanupRenderTargetDx12(bool clearQueue)
     for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
     {
         SAFE_RELEASE(g_mainRenderTargetResource[i]);
+        SAFE_RELEASE(g_shadowCopyTarget[i]);
     }
 
     LOG_TRACE("clearQueue: {}", clearQueue);
@@ -401,15 +418,17 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
     }
 }
 
-static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
+static bool RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, ID3D12Resource* const* shadowBuffers,
+                             UINT shadowBufferCount)
 {
     bool drawMenu = false;
+    bool copiedShadow = false;
     IDXGISwapChain3* pSwapChain = nullptr;
 
     do
     {
         if (pSwapChainPlain->QueryInterface(IID_PPV_ARGS(&pSwapChain)) != S_OK || pSwapChain == nullptr)
-            return;
+            return false;
 
         if (!MenuOverlayBase::IsInited())
             break;
@@ -429,7 +448,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
     {
         MenuOverlayBase::HideMenu();
         auto releaseResult = pSwapChain->Release();
-        return;
+        return false;
     }
 
     LOG_FUNC();
@@ -466,7 +485,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                 MenuOverlayBase::HideMenu();
                 CleanupRenderTargetDx12(true);
                 pSwapChain->Release();
-                return;
+                return false;
             }
 
             SIZE_T rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -496,7 +515,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                 MenuOverlayBase::HideMenu();
                 CleanupRenderTargetDx12(true);
                 pSwapChain->Release();
-                return;
+                return false;
             }
 
             g_pd3dSrvDescHeapAlloc.Create(device, g_pd3dSrvDescHeap);
@@ -513,7 +532,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                 MenuOverlayBase::HideMenu();
                 CleanupRenderTargetDx12(true);
                 pSwapChain->Release();
-                return;
+                return false;
             }
         }
 
@@ -525,7 +544,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
             MenuOverlayBase::HideMenu();
             CleanupRenderTargetDx12(true);
             pSwapChain->Release();
-            return;
+            return false;
         }
 
         result = g_pd3dCommandList->Close();
@@ -535,7 +554,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
             MenuOverlayBase::HideMenu();
             CleanupRenderTargetDx12(false);
             pSwapChain->Release();
-            return;
+            return false;
         }
 
         result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_menuFence));
@@ -546,7 +565,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
             MenuOverlayBase::HideMenu();
             CleanupRenderTargetDx12(true);
             pSwapChain->Release();
-            return;
+            return false;
         }
 
         g_menuFence->SetName(L"MenuFence");
@@ -575,17 +594,28 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
         ImGui_ImplDX12_Init(&initInfo);
 
         pSwapChain->Release();
-        return;
+        return false;
     }
 
     if (_isInited && currentSCCommandQueue != nullptr)
     {
+        const bool wantShadow = (shadowBuffers != nullptr && shadowBufferCount > 0 && shadowBuffers[0] != nullptr);
+        const bool haveShadow = (g_shadowCopyTarget[0] != nullptr);
+        const bool shadowMismatch =
+            (wantShadow != haveShadow) || (wantShadow && g_mainRenderTargetResource[0] != shadowBuffers[0]);
+
         // Generate render targets
-        if (!g_mainRenderTargetResource[0])
+        if (!g_mainRenderTargetResource[0] || shadowMismatch)
         {
-            CreateRenderTargetDx12(device, pSwapChain);
-            pSwapChain->Release();
-            return;
+            if (g_mainRenderTargetResource[0])
+                CleanupRenderTargetDx12(false);
+
+            CreateRenderTargetDx12(device, pSwapChain, shadowBuffers, shadowBufferCount);
+            if (!g_mainRenderTargetResource[0])
+            {
+                pSwapChain->Release();
+                return false;
+            }
         }
 
         // If everything is ready render the frame
@@ -598,7 +628,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
             if (backBufferIdx >= NUM_BACK_BUFFERS || !g_mainRenderTargetResource[backBufferIdx])
             {
                 pSwapChain->Release();
-                return;
+                return false;
             }
 
             ImGui_ImplDX12_NewFrame();
@@ -618,15 +648,22 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
             else
                 MenuCommon::SetBackgroundBlur(ImTextureID_Invalid);
 
-            if (MenuOverlayBase::RenderMenu())
+            const bool menuRendered = MenuOverlayBase::RenderMenu();
+            ID3D12Resource* const copyTarget = g_shadowCopyTarget[backBufferIdx];
+
+            if (menuRendered || copyTarget != nullptr)
             {
-                ImGui::Render();
+                if (menuRendered)
+                    ImGui::Render();
 
-                const bool blurMenu = blurReady && MenuCommon::BackgroundBlurUsed();
-                ID3D12CommandAllocator* commandAllocator = g_commandAllocators[g_menuSlot];
+                const bool blurMenu = menuRendered && blurReady && MenuCommon::BackgroundBlurUsed();
+                const UINT allocatorIdx = g_menuSlot;
+                ID3D12CommandAllocator* commandAllocator = g_commandAllocators[allocatorIdx];
 
-                // Previous command list recorded with this allocator might still be executing
-                const UINT64 waitValue = g_allocatorFenceValues[g_menuSlot];
+                // Previous command list recorded with this allocator might still be executing.
+                // Rotating through all NUM_BACK_BUFFERS allocators keeps small swapchains (e.g. 3 buffers)
+                // from stalling on GPU work queued behind a producer fence on the present queue.
+                const UINT64 waitValue = g_allocatorFenceValues[allocatorIdx];
                 if (g_menuFence != nullptr && g_menuFence->GetCompletedValue() < waitValue)
                 {
                     DWORD waitResult = WAIT_FAILED;
@@ -638,7 +675,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                     {
                         LOG_ERROR("Menu fence wait failed: {:X}", waitResult);
                         pSwapChain->Release();
-                        return;
+                        return false;
                     }
                 }
 
@@ -648,46 +685,103 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                     LOG_ERROR("commandAllocator->Reset: {0:X}", (unsigned long) result);
                     CleanupRenderTargetDx12(false);
                     pSwapChain->Release();
-                    return;
+                    return false;
                 }
-
-                D3D12_RESOURCE_BARRIER barrier = {};
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-                barrier.Transition.pResource = g_mainRenderTargetResource[backBufferIdx];
-                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
                 result = g_pd3dCommandList->Reset(commandAllocator, nullptr);
                 if (result != S_OK)
                 {
                     LOG_ERROR("g_pd3dCommandList->Reset: {0:X}", (unsigned long) result);
                     pSwapChain->Release();
-                    return;
+                    return false;
                 }
 
-                if (blurMenu)
+                if (menuRendered)
                 {
-                    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                    g_pd3dCommandList->ResourceBarrier(1, &barrier);
-
-                    // The blur's descriptor slot follows the allocator, it is fenced the same way
-                    g_menuBlur->Dispatch(g_pd3dCommandList, g_mainRenderTargetResource[backBufferIdx], g_menuSlot);
-
-                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    D3D12_RESOURCE_BARRIER barrier = {};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    barrier.Transition.pResource = g_mainRenderTargetResource[backBufferIdx];
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
                     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+                    if (blurMenu)
+                    {
+                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        g_pd3dCommandList->ResourceBarrier(1, &barrier);
+
+                        g_menuBlur->Dispatch(g_pd3dCommandList, g_mainRenderTargetResource[backBufferIdx],
+                                             allocatorIdx); // the blur's descriptor slot follows the allocator
+
+                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    }
+
+                    g_pd3dCommandList->ResourceBarrier(1, &barrier);
+                    g_pd3dCommandList->OMSetRenderTargets(1, &g_mainRenderTargetDescriptor[backBufferIdx], FALSE, NULL);
+                    g_pd3dCommandList->SetDescriptorHeaps(1, &g_pd3dSrvDescHeap);
+
+                    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_pd3dCommandList);
+
+                    if (copyTarget != nullptr)
+                    {
+                        // Atomically copy the composited shadow image to the live swapchain back buffer so the
+                        // back buffer never holds an un-overlaid frame under DXGI_PRESENT_ALLOW_TEARING.
+                        D3D12_RESOURCE_BARRIER preCopy[2] = {};
+                        preCopy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        preCopy[0].Transition = { g_mainRenderTargetResource[backBufferIdx],
+                                                  D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                  D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                  D3D12_RESOURCE_STATE_COPY_SOURCE };
+                        preCopy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        preCopy[1].Transition = { copyTarget, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                  D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST };
+                        g_pd3dCommandList->ResourceBarrier(2, preCopy);
+
+                        g_pd3dCommandList->CopyResource(copyTarget, g_mainRenderTargetResource[backBufferIdx]);
+
+                        D3D12_RESOURCE_BARRIER postCopy[2] = {};
+                        postCopy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        postCopy[0].Transition = { g_mainRenderTargetResource[backBufferIdx],
+                                                   D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                   D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT };
+                        postCopy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        postCopy[1].Transition = { copyTarget, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT };
+                        g_pd3dCommandList->ResourceBarrier(2, postCopy);
+                    }
+                    else
+                    {
+                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                        g_pd3dCommandList->ResourceBarrier(1, &barrier);
+                    }
                 }
+                else
+                {
+                    D3D12_RESOURCE_BARRIER preCopy[2] = {};
+                    preCopy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    preCopy[0].Transition = { g_mainRenderTargetResource[backBufferIdx],
+                                              D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT,
+                                              D3D12_RESOURCE_STATE_COPY_SOURCE };
+                    preCopy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    preCopy[1].Transition = { copyTarget, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                              D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST };
+                    g_pd3dCommandList->ResourceBarrier(2, preCopy);
 
-                g_pd3dCommandList->ResourceBarrier(1, &barrier);
-                g_pd3dCommandList->OMSetRenderTargets(1, &g_mainRenderTargetDescriptor[backBufferIdx], FALSE, NULL);
-                g_pd3dCommandList->SetDescriptorHeaps(1, &g_pd3dSrvDescHeap);
+                    g_pd3dCommandList->CopyResource(copyTarget, g_mainRenderTargetResource[backBufferIdx]);
 
-                ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_pd3dCommandList);
-
-                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                g_pd3dCommandList->ResourceBarrier(1, &barrier);
+                    D3D12_RESOURCE_BARRIER postCopy[2] = {};
+                    postCopy[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    postCopy[0].Transition = { g_mainRenderTargetResource[backBufferIdx],
+                                               D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT };
+                    postCopy[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    postCopy[1].Transition = { copyTarget, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT };
+                    g_pd3dCommandList->ResourceBarrier(2, postCopy);
+                }
 
                 result = g_pd3dCommandList->Close();
                 if (result != S_OK)
@@ -695,7 +789,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                     LOG_ERROR("g_pd3dCommandList->Close: {0:X}", (unsigned long) result);
                     CleanupRenderTargetDx12(true);
                     pSwapChain->Release();
-                    return;
+                    return false;
                 }
 
                 ID3D12CommandList* ppCommandLists[] = { g_pd3dCommandList };
@@ -706,13 +800,15 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                     result = ((ID3D12CommandQueue*) currentSCCommandQueue)->Signal(g_menuFence, ++g_menuFenceValue);
 
                     if (result == S_OK)
-                        g_allocatorFenceValues[g_menuSlot] = g_menuFenceValue;
+                        g_allocatorFenceValues[allocatorIdx] = g_menuFenceValue;
                     else
                         LOG_ERROR("Menu fence Signal: {:X}", (unsigned long) result);
                 }
 
                 // The submitted list still uses this allocator, never reset it on the next draw
-                g_menuSlot = (g_menuSlot + 1) % NUM_BACK_BUFFERS;
+                g_menuSlot = (allocatorIdx + 1) % NUM_BACK_BUFFERS;
+                if (copyTarget != nullptr)
+                    copiedShadow = true;
             }
         }
         else
@@ -726,6 +822,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
     }
 
     pSwapChain->Release();
+    return copiedShadow;
 }
 
 ID3D12GraphicsCommandList* MenuOverlayDx::MenuCommandList() { return g_pd3dCommandList; }
@@ -750,13 +847,14 @@ void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
         CleanupRenderTargetDx12(clearQueue);
 }
 
-void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
-                            const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP)
+bool MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
+                            const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
+                            ID3D12Resource* const* shadowBuffers, UINT shadowBufferCount)
 {
     if (!Config::Instance()->OverlayMenu.value_or_default())
     {
         MenuOverlayBase::Present();
-        return;
+        return false;
     }
 
     LOG_DEBUG("");
@@ -767,11 +865,12 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     {
         LOG_TRACE("Menu is on window {:X}, skipping swapchain of {:X}", (size_t) MenuOverlayBase::Handle(),
                   (size_t) hWnd);
-        return;
+        return false;
     }
 
     _lastMenuPresent = std::chrono::steady_clock::now();
 
+    bool copiedShadow = false;
     ID3D12CommandQueue* cq = nullptr;
     ID3D11Device* device = nullptr;
     ID3D12Device* device12 = nullptr;
@@ -865,7 +964,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (_dx11Device)
             RenderImGui_DX11(pSwapChain);
         else if (_dx12Device)
-            RenderImGui_DX12(pSwapChain);
+            copiedShadow = RenderImGui_DX12(pSwapChain, shadowBuffers, shadowBufferCount);
     }
 
     // release used objects
@@ -877,6 +976,8 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     if (device12 != nullptr)
         device12->Release();
+
+    return copiedShadow;
 }
 
 void MenuOverlayDx::ApplyThemeStyle() { MenuOverlayBase::ApplyThemeStyle(); }

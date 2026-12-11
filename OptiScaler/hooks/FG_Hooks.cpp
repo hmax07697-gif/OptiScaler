@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <plugins/PluginApi.h>
 #include "FG_Hooks.h"
 #include <Config.h>
 
@@ -216,6 +217,10 @@ static bool CheckForFGStatus()
     //    return false;
 
     if (State::Instance().activeFgInput == FGInput::NoFG || State::Instance().activeFgInput == FGInput::NvngxFG)
+        return false;
+
+    // The provider is tied to swapchain creation and cannot be exchanged live.
+    if (State::Instance().activeFgOutput != FGOutput::NoFG && !PluginApi::ReserveNativeFrameGeneration())
         return false;
 
     // Disable FG if amd dll is not found

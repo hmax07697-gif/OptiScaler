@@ -752,7 +752,7 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
 
     // Do not call ReadGpuTime twice for shaders
     if (lastUpscalerTime)
-        detailedGpuTimes.emplace_back(DetailedGpuTime { ShortName(), lastUpscalerTime.value(), true });
+        detailedGpuTimes.emplace_back(DetailedGpuTime { ShownShortName(), lastUpscalerTime.value(), true });
 
     if (lastRcasTime)
         detailedGpuTimes.emplace_back(DetailedGpuTime { RCAS->TimedShaderName(), lastRcasTime.value(), true });

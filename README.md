@@ -1,3 +1,10 @@
+> [!NOTE]
+> **This is OptiScaler, WrongGPU edition.** It is OptiScaler with a few additions for [WrongGPU](https://github.com/phantoslayer21/WrongGPU):
+> custom upscalers shown by their own name, and a plugin interface that WrongGPU uses for ray reconstruction and frame generation.
+> The WrongGPU launcher downloads and installs it for you. The changes are listed in [WRONGGPU-EDITION.md](WRONGGPU-EDITION.md),
+> and builds are on the [releases page](https://github.com/phantoslayer21/OptiScaler/releases). Everything below is OptiScaler's own README.
+> All credit for OptiScaler goes to its authors: for OptiScaler itself, see [optiscaler/OptiScaler](https://github.com/optiscaler/OptiScaler).
+
 <div align="center">
 
   ![Logo](https://github.com/user-attachments/assets/c7dad5da-0b29-4710-8a57-b58e4e407abd)

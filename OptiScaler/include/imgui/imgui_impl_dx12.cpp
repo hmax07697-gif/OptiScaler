@@ -103,10 +103,11 @@ static ImGui_ImplDX12_Data* ImGui_ImplDX12_GetBackendData()
 // Buffers used during the rendering of a frame
 struct ImGui_ImplDX12_RenderBuffers
 {
-    ID3D12Resource*     IndexBuffer;
-    ID3D12Resource*     VertexBuffer;
-    int                 IndexBufferSize;
-    int                 VertexBufferSize;
+    ID3D12Resource*             IndexBuffer;
+    ID3D12Resource*             VertexBuffer;
+    int                         IndexBufferSize;
+    int                         VertexBufferSize;
+    ImVector<ID3D12Resource*>   PendingUploadBuffers;
 };
 
 // Buffers used for secondary viewports created by the multi-viewports systems
@@ -190,6 +191,7 @@ struct VERTEX_CONSTANT_BUFFER_DX12
 // Forward Declarations
 static void ImGui_ImplDX12_InitPlatformInterface();
 static void ImGui_ImplDX12_ShutdownPlatformInterface();
+static void ImGui_ImplDX12_UpdateTextureInternal(ImTextureData* tex, ID3D12GraphicsCommandList* inline_cmd_list, ImGui_ImplDX12_RenderBuffers* inline_fr);
 
 // Functions
 static void ImGui_ImplDX12_SetupRenderState(ImDrawData* draw_data, ID3D12GraphicsCommandList* command_list, ImGui_ImplDX12_RenderBuffers* fr)
@@ -261,18 +263,22 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
     if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f)
         return;
 
-    // Catch up with texture updates. Most of the times, the list will have 1 element with an OK status, aka nothing to do.
-    // (This almost always points to ImGui::GetPlatformIO().Textures[] but is part of ImDrawData to allow overriding or disabling texture updates).
-    if (draw_data->Textures != nullptr)
-        for (ImTextureData* tex : *draw_data->Textures)
-            if (tex->Status != ImTextureStatus_OK)
-                ImGui_ImplDX12_UpdateTexture(tex);
-
     // FIXME: We are assuming that this only gets called once per frame!
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     ImGui_ImplDX12_ViewportData* vd = (ImGui_ImplDX12_ViewportData*)draw_data->OwnerViewport->RendererUserData;
     vd->FrameIndex++;
     ImGui_ImplDX12_RenderBuffers* fr = &vd->FrameRenderBuffers[vd->FrameIndex % bd->numFramesInFlight];
+
+    // Release texture upload buffers recorded into this frame slot numFramesInFlight frames ago.
+    for (int i = 0; i < fr->PendingUploadBuffers.Size; i++)
+        SafeRelease(fr->PendingUploadBuffers[i]);
+    fr->PendingUploadBuffers.shrink(0);
+
+    // Catch up with texture updates inline on command_list so uploads never drain the present queue on CPU.
+    if (draw_data->Textures != nullptr)
+        for (ImTextureData* tex : *draw_data->Textures)
+            if (tex->Status != ImTextureStatus_OK)
+                ImGui_ImplDX12_UpdateTextureInternal(tex, command_list, fr);
 
     // Create and grow vertex/index buffers if needed
     if (fr->VertexBuffer == nullptr || fr->VertexBufferSize < draw_data->TotalVtxCount)
@@ -420,7 +426,7 @@ static void ImGui_ImplDX12_DestroyTexture(ImTextureData* tex)
     tex->BackendUserData = nullptr;
 }
 
-void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
+static void ImGui_ImplDX12_UpdateTextureInternal(ImTextureData* tex, ID3D12GraphicsCommandList* inline_cmd_list, ImGui_ImplDX12_RenderBuffers* inline_fr)
 {
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     bool need_barrier_before_copy = true; // Do we need a resource barrier before we copy new data in?
@@ -521,33 +527,46 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         HRESULT hr = bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer));
         IM_ASSERT(SUCCEEDED(hr));
-
-        // Create temporary command list and execute immediately
-        ID3D12Fence* fence = nullptr;
-        hr = bd->pd3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
-        IM_ASSERT(SUCCEEDED(hr));
-
-        HANDLE event = ::CreateEvent(0, 0, 0, 0);
-        IM_ASSERT(event != nullptr);
-
-        // FIXME-OPT: Create once and reuse?
-        ID3D12CommandAllocator* cmdAlloc = nullptr;
-        hr = bd->pd3dDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc));
-        IM_ASSERT(SUCCEEDED(hr));
-
-        // FIXME-OPT: Can be use the one from user? (pass ID3D12GraphicsCommandList* to ImGui_ImplDX12_UpdateTextures)
-        ID3D12GraphicsCommandList* cmdList = nullptr;
-        hr = bd->pd3dDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc, nullptr, IID_PPV_ARGS(&cmdList));
-        IM_ASSERT(SUCCEEDED(hr));
+        if (FAILED(hr) || uploadBuffer == nullptr)
+            return;
 
         // Copy to upload buffer
         void* mapped = nullptr;
         D3D12_RANGE range = { 0, upload_size };
         hr = uploadBuffer->Map(0, &range, &mapped);
         IM_ASSERT(SUCCEEDED(hr));
+        if (FAILED(hr) || mapped == nullptr)
+        {
+            uploadBuffer->Release();
+            return;
+        }
         for (int y = 0; y < upload_h; y++)
             memcpy((void*)((uintptr_t)mapped + y * upload_pitch_dst), tex->GetPixelsAt(upload_x, upload_y + y), upload_pitch_src);
         uploadBuffer->Unmap(0, &range);
+
+        const bool use_inline = (inline_cmd_list != nullptr && inline_fr != nullptr);
+        ID3D12Fence* fence = nullptr;
+        HANDLE event = nullptr;
+        ID3D12CommandAllocator* cmdAlloc = nullptr;
+        ID3D12GraphicsCommandList* cmdList = inline_cmd_list;
+
+        if (!use_inline)
+        {
+            // Create temporary command list and execute immediately
+            hr = bd->pd3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+            IM_ASSERT(SUCCEEDED(hr));
+
+            event = ::CreateEvent(0, 0, 0, 0);
+            IM_ASSERT(event != nullptr);
+
+            // FIXME-OPT: Create once and reuse?
+            hr = bd->pd3dDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc));
+            IM_ASSERT(SUCCEEDED(hr));
+
+            // FIXME-OPT: Can be use the one from user? (pass ID3D12GraphicsCommandList* to ImGui_ImplDX12_UpdateTextures)
+            hr = bd->pd3dDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc, nullptr, IID_PPV_ARGS(&cmdList));
+            IM_ASSERT(SUCCEEDED(hr));
+        }
 
         if (need_barrier_before_copy)
         {
@@ -588,31 +607,43 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
             cmdList->ResourceBarrier(1, &barrier);
         }
 
-        hr = cmdList->Close();
-        IM_ASSERT(SUCCEEDED(hr));
+        if (use_inline)
+        {
+            inline_fr->PendingUploadBuffers.push_back(uploadBuffer);
+        }
+        else
+        {
+            hr = cmdList->Close();
+            IM_ASSERT(SUCCEEDED(hr));
 
-        ID3D12CommandQueue* cmdQueue = bd->pCommandQueue;
-        cmdQueue->ExecuteCommandLists(1, (ID3D12CommandList* const*)&cmdList);
-        hr = cmdQueue->Signal(fence, 1);
-        IM_ASSERT(SUCCEEDED(hr));
+            ID3D12CommandQueue* cmdQueue = bd->pCommandQueue;
+            cmdQueue->ExecuteCommandLists(1, (ID3D12CommandList* const*)&cmdList);
+            hr = cmdQueue->Signal(fence, 1);
+            IM_ASSERT(SUCCEEDED(hr));
 
-        // FIXME-OPT: Suboptimal?
-        // - To remove this may need to create NumFramesInFlight x ImGui_ImplDX12_FrameContext in backend data (mimick docking version)
-        // - Store per-frame in flight: upload buffer?
-        // - Where do cmdList and cmdAlloc fit?
-        fence->SetEventOnCompletion(1, event);
-        ::WaitForSingleObject(event, INFINITE);
+            // FIXME-OPT: Suboptimal?
+            // - To remove this may need to create NumFramesInFlight x ImGui_ImplDX12_FrameContext in backend data (mimick docking version)
+            // - Store per-frame in flight: upload buffer?
+            // - Where do cmdList and cmdAlloc fit?
+            fence->SetEventOnCompletion(1, event);
+            ::WaitForSingleObject(event, INFINITE);
 
-        cmdList->Release();
-        cmdAlloc->Release();
-        ::CloseHandle(event);
-        fence->Release();
-        uploadBuffer->Release();
+            cmdList->Release();
+            cmdAlloc->Release();
+            ::CloseHandle(event);
+            fence->Release();
+            uploadBuffer->Release();
+        }
         tex->SetStatus(ImTextureStatus_OK);
     }
 
     if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames >= (int)bd->numFramesInFlight)
         ImGui_ImplDX12_DestroyTexture(tex);
+}
+
+void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
+{
+    ImGui_ImplDX12_UpdateTextureInternal(tex, nullptr, nullptr);
 }
 
 bool    ImGui_ImplDX12_CreateDeviceObjects()
@@ -849,6 +880,9 @@ bool    ImGui_ImplDX12_CreateDeviceObjects()
 
 static void ImGui_ImplDX12_DestroyRenderBuffers(ImGui_ImplDX12_RenderBuffers* render_buffers)
 {
+    for (int i = 0; i < render_buffers->PendingUploadBuffers.Size; i++)
+        SafeRelease(render_buffers->PendingUploadBuffers[i]);
+    render_buffers->PendingUploadBuffers.clear();
     SafeRelease(render_buffers->IndexBuffer);
     SafeRelease(render_buffers->VertexBuffer);
     render_buffers->IndexBufferSize = render_buffers->VertexBufferSize = 0;

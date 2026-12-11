@@ -3,6 +3,7 @@
 
 #include <Util.h>
 #include <Config.h>
+#include <plugins/PluginApi.h>
 
 #include <proxies/KernelBase_Proxy.h>
 
@@ -338,6 +339,9 @@ static HRESULT hkD3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIVE
                                                D3D_FEATURE_LEVEL* pFeatureLevel,
                                                ID3D11DeviceContext** ppImmediateContext)
 {
+    if (pSwapChainDesc != nullptr && ppSwapChain != nullptr)
+        PluginApi::NoteSwapChainCreation();
+
     if (_skipDx11Create)
     {
 

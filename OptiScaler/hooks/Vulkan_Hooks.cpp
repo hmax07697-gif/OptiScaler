@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include <plugins/PluginApi.h>
+
 #include "Vulkan_Hooks.h"
 
 #include <Util.h>
@@ -374,6 +376,10 @@ static IFGFeature_Vk* CreateFGFeature()
 
     if (state.currentVkFG != nullptr || !supportedInput)
         return state.currentVkFG;
+
+    if ((state.activeFgOutput == FGOutput::FSRFG || state.activeFgOutput == FGOutput::DLSSG ||
+         state.activeFgOutput == FGOutput::Reprojection) && !PluginApi::ReserveNativeFrameGeneration())
+        return nullptr;
 
     if (state.activeFgOutput == FGOutput::FSRFG)
     {
@@ -1066,6 +1072,8 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
 {
     if (FromFGOutput(_ReturnAddress()))
         return o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+
+    PluginApi::NoteSwapChainCreation();
 
     LOG_FUNC();
 

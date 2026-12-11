@@ -9,6 +9,11 @@
 #include <imgui/imgui_internal.h>
 
 #include <charconv>
+#include <limits>
+
+#include <proxies/KernelBase_Proxy.h>
+#include "detours/detours.h"
+#include <hooks/D3D12_Hooks.h>
 
 struct OptiPlugin
 {
@@ -41,8 +46,44 @@ std::vector<std::unique_ptr<OptiPlugin>> _plugins;
 std::vector<HMODULE> _initedModules;
 std::vector<std::shared_ptr<PluginTab>> _tabs;
 std::vector<std::shared_ptr<PluginTab>> _pendingTabs;
+std::vector<std::shared_ptr<PluginTab>> _cards; // Custom tab cards, name is the card title
+std::vector<std::shared_ptr<PluginTab>> _frameGenSections;
 std::mutex _mutex;
 std::atomic<bool> _reInitRequested = false;
+
+ExternalFrameGenerationState _frameGenState;
+
+// The upscaler a plugin runs itself (ReportUpscaler)
+struct ReportedUpscalerState
+{
+    std::string name;
+    float gpuTimeMs = 0.0f;
+    ULONGLONG at = 0; // GetTickCount64 of the last report
+};
+ReportedUpscalerState _reported;
+std::mutex _reportedMutex;
+
+// Streamline functions plugins handle themselves (RegisterStreamlineRoutes)
+struct StreamlineRoute
+{
+    std::string exportName;
+    void* handler = nullptr;
+    void** next = nullptr;
+    bool installed = false;
+};
+
+struct PluginStreamlineRoutes
+{
+    OptiPlugin* plugin = nullptr;
+    std::vector<StreamlineRoute> routes;
+    OptiStreamlineHookedFn hooked = nullptr;
+    void* hookedUserData = nullptr;
+};
+
+std::vector<PluginStreamlineRoutes> _slRoutes;
+std::recursive_mutex _slMutex;
+HMODULE _slModule = nullptr; // interposer the routes are installed on, null while none is hooked
+uint32_t _slVersion[3] = {};
 
 // State of the draw callback that is running, widgets do nothing without it
 struct TabDrawState
@@ -191,6 +232,311 @@ bool Api_RegisterTab(OptiPlugin* plugin, const char* name, const char* descripti
     LOG_INFO("[{}] Registered tab: {}", plugin->name, name);
 
     return true;
+}
+
+bool Api_RegisterCustomCard(OptiPlugin* plugin, const char* title, OptiDrawTabFn draw, void* userData)
+{
+    if (plugin == nullptr || title == nullptr || title[0] == '\0' || draw == nullptr)
+        return false;
+
+    auto card = std::make_shared<PluginTab>();
+    card->plugin = plugin;
+    card->name = title;
+    card->draw = draw;
+    card->userData = userData;
+
+    std::lock_guard<std::mutex> lock(_mutex);
+    _cards.push_back(std::move(card));
+
+    LOG_INFO("[{}] Registered Custom tab card: {}", plugin->name, title);
+
+    return true;
+}
+
+bool Api_RegisterFrameGenSection(OptiPlugin* plugin, OptiDrawTabFn draw, void* userData)
+{
+    if (plugin == nullptr || draw == nullptr)
+        return false;
+
+    std::lock_guard<std::mutex> lock(_mutex);
+    const auto found = std::ranges::find_if(_frameGenSections, [plugin](const auto& entry) {
+        return entry->plugin == plugin;
+    });
+    if (found != _frameGenSections.end())
+        return (*found)->draw == draw && (*found)->userData == userData;
+
+    auto section = std::make_shared<PluginTab>();
+    section->plugin = plugin;
+    section->name = "Frame Gen";
+    section->draw = draw;
+    section->userData = userData;
+    _frameGenSections.push_back(std::move(section));
+    return true;
+}
+
+bool Api_ReportFrameGeneration(OptiPlugin* plugin, const char* name, const char* state, const char* text,
+                               const char* input, float displayedFps, float baseFps, bool generating)
+{
+    if (plugin == nullptr)
+        return false;
+
+    const auto claim =
+        _frameGenState.Report(plugin, name, state, text, input, displayedFps, baseFps, generating, GetTickCount64());
+    if (claim == ExternalFrameGenerationOwner::ClaimResult::SwapChainStarted)
+        LOG_WARN("[{}] External FG claim declined because swap-chain creation has already started", plugin->name);
+    return claim == ExternalFrameGenerationOwner::ClaimResult::Accepted;
+}
+
+void Api_ReportUpscaler(OptiPlugin* plugin, const char* name, float gpuTimeMs)
+{
+    if (plugin == nullptr || name == nullptr || name[0] == '\0')
+        return;
+
+    std::lock_guard<std::mutex> lock(_reportedMutex);
+
+    if (_reported.name != name)
+        _reported.name = name;
+
+    _reported.gpuTimeMs = std::isfinite(gpuTimeMs) && gpuTimeMs > 0.0f ? gpuTimeMs : 0.0f;
+    _reported.at = GetTickCount64();
+}
+
+PluginStreamlineRoutes* FindStreamlineRoutes(OptiPlugin* plugin)
+{
+    for (auto& entry : _slRoutes)
+    {
+        if (entry.plugin == plugin)
+            return &entry;
+    }
+
+    return nullptr;
+}
+
+bool CallStreamlineHooked(OptiStreamlineHookedFn hooked, HMODULE module, const uint32_t* version, void* userData)
+{
+    __try
+    {
+        hooked(module, version[0], version[1], version[2], userData);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// Installs the routes of one plugin on the hooked interposer, caller holds _slMutex
+void InstallRoutes(PluginStreamlineRoutes& entry)
+{
+    if (_slModule == nullptr)
+        return;
+
+    std::vector<StreamlineRoute*> pending;
+
+    DetourTransactionBegin();
+    DetourUpdateThread(GetCurrentThread());
+
+    for (auto& route : entry.routes)
+    {
+        if (route.installed)
+            continue;
+
+        auto target = reinterpret_cast<void*>(KernelBaseProxy::GetProcAddress_()(_slModule, route.exportName.c_str()));
+        if (target == nullptr)
+        {
+            LOG_WARN("[{}] Streamline route {}: not exported by this interposer", entry.plugin->name, route.exportName);
+            continue;
+        }
+
+        *route.next = target;
+        if (DetourAttach(route.next, route.handler) != NO_ERROR)
+        {
+            LOG_ERROR("[{}] Streamline route {}: attach failed", entry.plugin->name, route.exportName);
+            *route.next = nullptr;
+            continue;
+        }
+
+        pending.push_back(&route);
+    }
+
+    auto result = DetourTransactionCommit();
+    if (result != NO_ERROR)
+    {
+        LOG_ERROR("[{}] Streamline routes: commit failed {:X}", entry.plugin->name, result);
+        for (auto* route : pending)
+            *route->next = nullptr;
+        return;
+    }
+
+    for (auto* route : pending)
+        route->installed = true;
+
+    LOG_INFO("[{}] Installed {} Streamline route(s) on interposer {}.{}.{}", entry.plugin->name, pending.size(),
+             _slVersion[0], _slVersion[1], _slVersion[2]);
+}
+
+// Tells one plugin which interposer is hooked, caller holds _slMutex. The plugin may register its routes from here.
+void NotifyHooked(OptiPlugin* plugin)
+{
+    auto* entry = FindStreamlineRoutes(plugin);
+    if (entry == nullptr || entry->hooked == nullptr || _slModule == nullptr)
+        return;
+
+    auto hooked = entry->hooked;
+    auto userData = entry->hookedUserData;
+    if (!CallStreamlineHooked(hooked, _slModule, _slVersion, userData))
+    {
+        LOG_ERROR("[{}] Crashed in its Streamline callback, it is not called again", plugin->name);
+        if ((entry = FindStreamlineRoutes(plugin)) != nullptr)
+            entry->hooked = nullptr;
+    }
+}
+
+bool Api_RegisterStreamlineRoutes(OptiPlugin* plugin, const OptiStreamlineRoute* routes, uint32_t count)
+{
+    if (plugin == nullptr || routes == nullptr || count == 0)
+        return false;
+
+    std::vector<StreamlineRoute> copy;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const auto& route = routes[i];
+        if (route.exportName == nullptr || route.exportName[0] == '\0' || route.handler == nullptr ||
+            route.next == nullptr)
+        {
+            LOG_ERROR("[{}] Streamline route {} is invalid, none registered", plugin->name, i);
+            return false;
+        }
+
+        *route.next = nullptr;
+        copy.push_back({ route.exportName, route.handler, route.next, false });
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(_slMutex);
+
+    auto* entry = FindStreamlineRoutes(plugin);
+    if (entry != nullptr && !entry->routes.empty())
+    {
+        LOG_ERROR("[{}] Streamline routes are already registered", plugin->name);
+        return false;
+    }
+
+    if (entry == nullptr)
+    {
+        _slRoutes.push_back({ plugin });
+        entry = &_slRoutes.back();
+    }
+
+    entry->routes = std::move(copy);
+    LOG_INFO("[{}] Registered {} Streamline route(s)", plugin->name, count);
+
+    InstallRoutes(*entry);
+    return true;
+}
+
+bool Api_SetStreamlineCallback(OptiPlugin* plugin, OptiStreamlineHookedFn hooked, void* userData)
+{
+    if (plugin == nullptr)
+        return false;
+
+    auto gate = _frameGenState.AcquireInstallGate();
+    std::lock_guard<std::recursive_mutex> lock(_slMutex);
+
+    auto* entry = FindStreamlineRoutes(plugin);
+    if (entry == nullptr)
+    {
+        _slRoutes.push_back({ plugin });
+        entry = &_slRoutes.back();
+    }
+
+    entry->hooked = hooked;
+    entry->hookedUserData = userData;
+
+    // The interposer may already be hooked (games that link it at startup)
+    NotifyHooked(plugin);
+    return true;
+}
+
+// ---- NGX ray reconstruction provider (version 4)
+std::mutex _ngxRrMutex;
+OptiNgxRayReconstruction _ngxRr {};
+bool _ngxRrSet = false;
+
+bool Api_RegisterNgxRayReconstruction(OptiPlugin* plugin, const OptiNgxRayReconstruction* provider)
+{
+    if (plugin == nullptr || provider == nullptr || provider->size < sizeof(OptiNgxRayReconstruction) ||
+        provider->create == nullptr || provider->evaluate == nullptr || provider->release == nullptr)
+        return false;
+
+    std::lock_guard<std::mutex> lock(_ngxRrMutex);
+    if (_ngxRrSet)
+    {
+        LOG_WARN("[{}] An NGX ray reconstruction provider is already registered", plugin->name);
+        return false;
+    }
+
+    _ngxRr = *provider;
+    _ngxRr.size = sizeof(OptiNgxRayReconstruction);
+    _ngxRrSet = true;
+    LOG_INFO("[{}] Registered as the NGX ray reconstruction provider", plugin->name);
+    return true;
+}
+
+// ---- Work a plugin records into the game's command list (version 5)
+// Per thread: pairs come from the game's thread inside its own call (slEvaluateFeature, NGX evaluate)
+thread_local int _cmdListWorkDepth = 0;
+thread_local bool _cmdListWorkRestore = false; // tracking was on at the outermost Begin: End restores
+std::atomic<bool> _cmdListWorkLogged { false };
+std::atomic<bool> _cmdListWorkEndLogged { false };
+
+static std::string CmdListWorkOwner(OptiPlugin* plugin)
+{
+    return plugin != nullptr ? plugin->name : std::string("NGX ray reconstruction");
+}
+
+void Api_BeginExternalCommandListWork(OptiPlugin* plugin, void* commandList)
+{
+    if (commandList == nullptr || _cmdListWorkDepth++ > 0)
+        return;
+
+    auto config = Config::Instance();
+    const bool restoreCompute = config->RestoreComputeSignature.value_or_default();
+    const bool restoreGraphics = config->RestoreGraphicSignature.value_or_default();
+
+    if (!_cmdListWorkLogged.exchange(true))
+        LOG_INFO("[{}] Command list work bracket in use: restore compute {}, graphics {}, extended {}",
+                 CmdListWorkOwner(plugin), restoreCompute, restoreGraphics,
+                 config->ExtendedStateRestore.value_or_default());
+
+    // Tracking already off: one of OptiScaler's own upscaler calls is running and restores itself
+    _cmdListWorkRestore = D3D12Hooks::IsRootSignatureTrackingEnabled();
+    if (!_cmdListWorkRestore)
+        return;
+
+    if (restoreCompute || restoreGraphics)
+        D3D12Hooks::HookToCommandListLate(static_cast<ID3D12GraphicsCommandList*>(commandList));
+
+    // The plugin's bindings must not be recorded as the game's
+    D3D12Hooks::SetRootSignatureTracking(false);
+}
+
+void Api_EndExternalCommandListWork(OptiPlugin* plugin, void* commandList)
+{
+    if (commandList == nullptr || _cmdListWorkDepth == 0 || --_cmdListWorkDepth > 0)
+        return;
+
+    if (!_cmdListWorkRestore)
+        return;
+
+    _cmdListWorkRestore = false;
+    auto* cmdList = static_cast<ID3D12GraphicsCommandList*>(commandList);
+
+    if (!_cmdListWorkEndLogged.exchange(true))
+        LOG_INFO("[{}] First command list work end: game root signature known {}", CmdListWorkOwner(plugin),
+                 D3D12Hooks::CanRestoreRootSignature(cmdList));
+
+    D3D12Hooks::RestoreRoot(cmdList);
+    D3D12Hooks::SetRootSignatureTracking(true);
 }
 
 void Api_Section(const char* title)
@@ -521,7 +867,86 @@ const OptiPluginApi _api = {
     .ReInitUpscalers = Api_ReInitUpscalers,
 
     .RegisterProvider = Api_RegisterProvider,
+
+    .RegisterCustomCard = Api_RegisterCustomCard,
+    .ReportUpscaler = Api_ReportUpscaler,
+
+    .RegisterStreamlineRoutes = Api_RegisterStreamlineRoutes,
+    .SetStreamlineCallback = Api_SetStreamlineCallback,
+
+    .RegisterNgxRayReconstruction = Api_RegisterNgxRayReconstruction,
+
+    .BeginExternalCommandListWork = Api_BeginExternalCommandListWork,
+    .EndExternalCommandListWork = Api_EndExternalCommandListWork,
+
+    .ReportFrameGeneration = Api_ReportFrameGeneration,
+    .RegisterFrameGenSection = Api_RegisterFrameGenSection,
 };
+
+// Runs one tab or card callback with the widget state set up, a crash in it disables that entry
+void DrawEntry(PluginTab& tab, float menuScale, ImVec4 (*colorMap)(const ImVec4&), bool asCard)
+{
+    _menuScale = menuScale;
+
+    if (tab.faulted)
+    {
+        ImGui::TextColored(colorMap(ImVec4(1.0f, 0.4f, 0.4f, 1.0f)), "%s",
+                           asCard ? "A plugin crashed while drawing its card and it was disabled.\nCheck the log for details."
+                                  : "This plugin crashed while drawing its tab and was disabled.\nCheck the log for details.");
+        return;
+    }
+
+    // Lock isn't held while the plugin runs, it can register more tabs from here
+    TabDrawState state;
+    state.colorMap = colorMap;
+
+    // A card's content goes into a card with its title, a tab starts its cards itself
+    if (asCard)
+        state.card.emplace(tab.name.c_str());
+
+    ImGuiErrorRecoveryState recovery;
+    ImGui::ErrorRecoveryStoreState(&recovery);
+
+    ImGui::PushID(tab.plugin->name.c_str());
+    ImGui::PushID(tab.name.c_str());
+    ImGui::PushItemWidth(220.0f * menuScale);
+
+    _draw = &state;
+    const bool finished = CallDraw(tab.draw, tab.userData);
+    _draw = nullptr;
+
+    if (!finished)
+    {
+        LOG_ERROR("[{}] Crashed while drawing {} {}, disabling it", tab.plugin->name, asCard ? "card" : "tab", tab.name);
+        tab.faulted = true;
+
+        // Closes whatever was left open when the plugin crashed, popups of a combo for example.
+        // Also pops the IDs and the disabled state from above, but not the item width.
+        auto& io = ImGui::GetIO();
+        const bool enableAssert = io.ConfigErrorRecoveryEnableAssert;
+        const bool enableTooltip = io.ConfigErrorRecoveryEnableTooltip;
+        io.ConfigErrorRecoveryEnableAssert = false;
+        io.ConfigErrorRecoveryEnableTooltip = false;
+
+        ImGui::ErrorRecoveryTryToRecoverState(&recovery);
+
+        io.ConfigErrorRecoveryEnableAssert = enableAssert;
+        io.ConfigErrorRecoveryEnableTooltip = enableTooltip;
+
+        ImGui::PopItemWidth();
+        state.card.reset();
+        return;
+    }
+
+    if (state.disabled)
+        ImGui::EndDisabled();
+
+    state.card.reset();
+
+    ImGui::PopItemWidth();
+    ImGui::PopID();
+    ImGui::PopID();
+}
 } // namespace
 
 void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::filesystem::path& path)
@@ -567,7 +992,13 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::s
     LOG_INFO("Initializing plugin API for {}", plugin->name);
 
     bool accepted = false;
-    const bool finished = CallInit(init, &_api, plugin, &accepted);
+    bool finished = false;
+    {
+        auto gate = _frameGenState.AcquireInstallGate();
+        finished = CallInit(init, &_api, plugin, &accepted);
+        if (!finished || !accepted)
+            Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f, false);
+    }
 
     if (!finished)
         LOG_ERROR("[{}] Crashed in OptiPluginInit, its tabs are removed", plugin->name);
@@ -589,6 +1020,13 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::s
     }
 
     std::erase_if(_pendingTabs, [plugin](const auto& tab) { return tab->plugin == plugin; });
+
+    // A declined or crashed plugin's cards and Frame Gen sections go too (tabs were still pending)
+    if (plugin->initState != OptiPlugin::InitState::Accepted)
+    {
+        std::erase_if(_cards, [plugin](const auto& card) { return card->plugin == plugin; });
+        std::erase_if(_frameGenSections, [plugin](const auto& section) { return section->plugin == plugin; });
+    }
 }
 
 bool PluginApi::TakeReInitRequest() { return _reInitRequested.exchange(false); }
@@ -618,57 +1056,143 @@ void PluginApi::DrawTab(size_t index, float menuScale, ImVec4 (*colorMap)(const 
         tab = _tabs[index];
     }
 
-    if (tab->faulted)
+    DrawEntry(*tab, menuScale, colorMap, false);
+}
+
+bool PluginApi::DrawCustomCards(float menuScale, ImVec4 (*colorMap)(const ImVec4&))
+{
+    std::vector<std::shared_ptr<PluginTab>> cards;
+
     {
-        ImGui::TextColored(colorMap(ImVec4(1.0f, 0.4f, 0.4f, 1.0f)), "%s",
-                           "This plugin crashed while drawing its tab and was disabled.\nCheck the log for details.");
-        return;
+        std::lock_guard<std::mutex> lock(_mutex);
+        cards = _cards;
     }
 
-    // Lock isn't held while the plugin runs, it can register more tabs from here
-    TabDrawState state;
-    state.colorMap = colorMap;
+    for (const auto& card : cards)
+        DrawEntry(*card, menuScale, colorMap, true);
 
-    ImGuiErrorRecoveryState recovery;
-    ImGui::ErrorRecoveryStoreState(&recovery);
+    return !cards.empty();
+}
 
-    ImGui::PushID(tab->plugin->name.c_str());
-    ImGui::PushID(tab->name.c_str());
-    ImGui::PushItemWidth(220.0f * menuScale);
+ExternalFrameGenerationActivity PluginApi::ExternalFrameGeneration()
+{
+    return _frameGenState.Activity(GetTickCount64());
+}
 
-    _draw = &state;
-    const bool finished = CallDraw(tab->draw, tab->userData);
-    _draw = nullptr;
+bool PluginApi::HasExternalFrameGeneration() { return _frameGenState.HasOwner(); }
 
-    if (!finished)
+bool PluginApi::ReserveNativeFrameGeneration() { return _frameGenState.ReserveNative(); }
+
+void PluginApi::NoteSwapChainCreation() { _frameGenState.NoteSwapChainCreation(); }
+
+PluginApi::FrameGenerationReport PluginApi::ReportedFrameGeneration()
+{
+    return _frameGenState.Snapshot(GetTickCount64());
+}
+
+void PluginApi::DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const ImVec4&))
+{
+    std::vector<std::shared_ptr<PluginTab>> sections;
     {
-        LOG_ERROR("[{}] Crashed while drawing tab {}, disabling it", tab->plugin->name, tab->name);
-        tab->faulted = true;
-
-        // Closes whatever was left open when the plugin crashed, popups of a combo for example.
-        // Also pops the IDs and the disabled state from above, but not the item width.
-        auto& io = ImGui::GetIO();
-        const bool enableAssert = io.ConfigErrorRecoveryEnableAssert;
-        const bool enableTooltip = io.ConfigErrorRecoveryEnableTooltip;
-        io.ConfigErrorRecoveryEnableAssert = false;
-        io.ConfigErrorRecoveryEnableTooltip = false;
-
-        ImGui::ErrorRecoveryTryToRecoverState(&recovery);
-
-        io.ConfigErrorRecoveryEnableAssert = enableAssert;
-        io.ConfigErrorRecoveryEnableTooltip = enableTooltip;
-
-        ImGui::PopItemWidth();
-        state.card.reset();
-        return;
+        std::lock_guard<std::mutex> lock(_mutex);
+        sections = _frameGenSections;
     }
 
-    if (state.disabled)
-        ImGui::EndDisabled();
+    for (const auto& section : sections)
+    {
+        ImGui::Spacing();
+        DrawEntry(*section, menuScale, colorMap, false);
+    }
+}
 
-    state.card.reset();
+bool PluginApi::ReportedUpscaler(std::string* name, float* gpuTimeMs)
+{
+    std::lock_guard<std::mutex> lock(_reportedMutex);
 
-    ImGui::PopItemWidth();
-    ImGui::PopID();
-    ImGui::PopID();
+    if (_reported.at == 0 || GetTickCount64() - _reported.at > 500)
+        return false;
+
+    if (name != nullptr)
+        *name = _reported.name;
+
+    if (gpuTimeMs != nullptr)
+        *gpuTimeMs = _reported.gpuTimeMs;
+
+    return true;
+}
+
+void PluginApi::OnInterposerHooked(HMODULE module, uint32_t major, uint32_t minor, uint32_t patch)
+{
+    auto gate = _frameGenState.AcquireInstallGate();
+    std::lock_guard<std::recursive_mutex> lock(_slMutex);
+
+    _slModule = module;
+    _slVersion[0] = major;
+    _slVersion[1] = minor;
+    _slVersion[2] = patch;
+
+    // Callbacks first (a plugin checks the version and registers its routes there), then every registered route
+    std::vector<OptiPlugin*> plugins;
+    for (auto& entry : _slRoutes)
+        plugins.push_back(entry.plugin);
+
+    for (auto* plugin : plugins)
+        NotifyHooked(plugin);
+
+    for (auto& entry : _slRoutes)
+        InstallRoutes(entry);
+}
+
+void PluginApi::OnInterposerUnhooking()
+{
+    std::lock_guard<std::recursive_mutex> lock(_slMutex);
+
+    if (_slModule == nullptr)
+        return;
+
+    DetourTransactionBegin();
+    DetourUpdateThread(GetCurrentThread());
+
+    for (auto& entry : _slRoutes)
+    {
+        for (auto& route : entry.routes)
+        {
+            if (route.installed)
+                DetourDetach(route.next, route.handler);
+        }
+    }
+
+    auto result = DetourTransactionCommit();
+    if (result != NO_ERROR)
+        LOG_ERROR("Streamline routes: detach failed {:X}", result);
+
+    for (auto& entry : _slRoutes)
+    {
+        for (auto& route : entry.routes)
+        {
+            if (route.installed)
+            {
+                *route.next = nullptr;
+                route.installed = false;
+            }
+        }
+    }
+
+    _slModule = nullptr;
+}
+
+void PluginApi::BeginCommandListWork(OptiPlugin* plugin, void* commandList)
+{
+    Api_BeginExternalCommandListWork(plugin, commandList);
+}
+
+void PluginApi::EndCommandListWork(OptiPlugin* plugin, void* commandList)
+{
+    Api_EndExternalCommandListWork(plugin, commandList);
+}
+
+const OptiNgxRayReconstruction* PluginApi::NgxRayReconstruction()
+{
+    std::lock_guard<std::mutex> lock(_ngxRrMutex);
+    return _ngxRrSet ? &_ngxRr : nullptr;
 }

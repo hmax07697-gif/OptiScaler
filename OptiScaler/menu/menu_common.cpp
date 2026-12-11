@@ -10,6 +10,7 @@
 #include <proxies/XeSS_Proxy.h>
 #include <proxies/XeFG_Proxy.h>
 #include <proxies/FfxApi_Proxy.h>
+#include <misc/WrongGpuHostEvent.h>
 #include <upscalers/ffx/FFXFeature.h>
 #include <upscalers/dlssd/DLSSDFeature.h>
 #include <fsr4/FSR4Models.h>
@@ -615,6 +616,10 @@ inline std::string StrFmt(const char* fmt, ...)
 
 static std::string NameWithVersion(IFeature* feature)
 {
+    // A custom upscaler goes by its own name for the chosen version, not by the FSR version parsed from it
+    if (auto name = feature->DisplayName(); !name.empty())
+        return name;
+
     const auto version = feature->Version();
     return StrFmt("%s %u.%u.%u", feature->ShortName().c_str(), version.major, version.minor, version.patch);
 }
@@ -637,6 +642,16 @@ struct NvngxPickSnapshot
 };
 
 static std::optional<NvngxPickSnapshot> nvngxPickSnapshot;
+
+// An upscaler a plugin runs itself (PluginApi ReportUpscaler, ray reconstruction for example) while none of
+// OptiScaler's own upscalers is in use: its name and the GPU time of its last frame
+static bool PluginUpscaler(IFeature* feature, std::string* name = nullptr, float* gpuTimeMs = nullptr)
+{
+    if (feature != nullptr && feature->IsInited() && !feature->IsFrozen())
+        return false;
+
+    return PluginApi::ReportedUpscaler(name, gpuTimeMs);
+}
 
 // CARDS -----------------------------
 static void DrawCardTitle(const char* label)
@@ -844,7 +859,7 @@ void MenuCommon::ShowTooltip(const char* tip)
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
         ImGui::BeginTooltip();
-        ImGui::Text(tip);
+        ImGui::TextUnformatted(tip);
         ImGui::EndTooltip();
     }
 }
@@ -1076,6 +1091,29 @@ static bool IsOn12(Upscaler upscaler)
     default:
         return false;
     }
+}
+
+// WrongGPU edition: the player selected version `versionId` in the version box. WrongGPU's FFX dll exports
+// WrongGpuHostSelectedV1 (WrongGPU's include/wronggpu_host_event.h) and records a selection of one of its models as the
+// player's model choice, so it is called before the backend change recreates the upscaler. Only a selection made here
+// calls it, never an index read from the ini. A dll without the export is not called (0). What the box then does is
+// misc/WrongGpuHostEvent.h's OnVersionSelected: 1 recreate (also for the entry already selected), 0 as before, negative
+// not saved (nothing changes; the player is told to try again).
+static int32_t NotifyHostSelected(HMODULE module, uint64_t versionId)
+{
+    const int32_t result = wronggpu_edition::CallHostSelected(
+        [module]() -> wronggpu_edition::PfnHostSelected
+        {
+            return module != nullptr ? reinterpret_cast<wronggpu_edition::PfnHostSelected>(
+                                           GetProcAddress(module, "WrongGpuHostSelectedV1"))
+                                     : nullptr;
+        },
+        versionId);
+
+    if (result != 0)
+        LOG_INFO("WrongGPU: the player selected version {:X}, result {}", versionId, result);
+
+    return result;
 }
 
 // Name without the w/Dx12 suffix, that one is shown as a tag in the list instead
@@ -2355,6 +2393,7 @@ struct MenuCommon::RenderMenuContext
     double fgOutputFrameTimeMs = 0.0;
     // The game's own frame time with an FG input, 0 when it isn't measured
     double baseFrameTimeMs = 0.0;
+    PluginApi::FrameGenerationReport pluginFrameGen;
     float menuResScale = 1.0f;
     float fpsScale = 1.0f;
     float averageFrameTime = 0.0f;
@@ -2404,6 +2443,8 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
         frameTime = lastFrameTime;
         frameRate = 1000.0 / frameTime;
     }
+
+    ctx.pluginFrameGen = PluginApi::ReportedFrameGeneration();
 
     ctx.fgOutputFrameTimeMs = fgOutputPresentRate.FrameTime(now);
 
@@ -2846,6 +2887,8 @@ void MenuCommon::UpdateFrameTimeAverages(RenderMenuContext& ctx)
 
         float lastFT = static_cast<float>(state.frameTimes.empty() ? 0.0f : state.frameTimes.back());
         float lastUT = static_cast<float>(state.upscaleTimes.empty() ? 0.0f : state.upscaleTimes.back());
+        if (float pluginTime = 0.0f; PluginUpscaler(ctx.currentFeature, nullptr, &pluginTime))
+            lastUT = pluginTime;
 
         if (!fgOutputPresentRate.TakeIntervals([](double ms) { gFrameTimes.Push(static_cast<float>(ms)); }))
             gFrameTimes.Push(lastFT);
@@ -3079,6 +3122,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 fgText = formatFg("DLSSG", fg->GetMaxInterpolationCount());
             }
 
+            if (!ctx.pluginFrameGen.name.empty())
+                fgText = ctx.pluginFrameGen.name + " " + ctx.pluginFrameGen.state;
+
             const auto overlayType = config->FpsOverlayType.value_or_default();
             const bool hasFeature = currentFeature && !currentFeature->IsFrozen();
 
@@ -3135,6 +3181,13 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                                      NameWithVersion(currentFeature).c_str(), usesDx12CompatLayer ? " w/Dx12" : "");
             }
 
+            float pluginTime = 0.0f;
+            std::string pluginName;
+            const bool pluginUpscaler = PluginUpscaler(currentFeature, &pluginName, &pluginTime);
+
+            if (featureText.empty() && pluginUpscaler)
+                featureText = StrFmt("%s -> %s", ApiUpscalerInputName(state.currentInputApiName).c_str(), pluginName.c_str());
+
             // The values that change every frame, as their average over the update interval so they can be read
             struct ShownTimes
             {
@@ -3157,7 +3210,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             summed.frameTime += frameTime;
             summed.averageFrameTime += averageFrameTime;
             summed.lastFrameTime += state.frameTimes.empty() ? 0.0 : state.frameTimes.back();
-            summed.lastUpscalerTime += state.upscaleTimes.empty() ? 0.0 : state.upscaleTimes.back();
+            summed.lastUpscalerTime += pluginUpscaler            ? pluginTime
+                                       : state.upscaleTimes.empty() ? 0.0
+                                                                    : state.upscaleTimes.back();
             summed.averageUpscalerTime += averageUpscalerFT;
             summedFrames++;
 
@@ -3188,9 +3243,21 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
 
             // With an FG input also the measured base frame rate, but only while FG is generating frames
             const bool fgGenerating = (fg != nullptr && fg->IsGenerating()) || nvngxFgGenerating;
-            const std::string fpsValue = (shown.baseFrameTime > 0.0 && fgGenerating)
-                                             ? StrFmt("%.1f/%.1f", shown.frameRate, 1000.0 / shown.baseFrameTime)
-                                             : StrFmt("%.1f", shown.frameRate);
+
+            // External FG supplies rates for the same sample window, including skipped images.
+            std::string fpsValue;
+            if (ctx.pluginFrameGen.displayedFps > 0.0f)
+            {
+                fpsValue = ctx.pluginFrameGen.baseFps > 0.0f
+                               ? StrFmt("%.1f/%.1f", ctx.pluginFrameGen.displayedFps, ctx.pluginFrameGen.baseFps)
+                               : StrFmt("%.1f", ctx.pluginFrameGen.displayedFps);
+            }
+            else
+            {
+                fpsValue = (shown.baseFrameTime > 0.0 && fgGenerating)
+                               ? StrFmt("%.1f/%.1f", shown.frameRate, 1000.0 / shown.baseFrameTime)
+                               : StrFmt("%.1f", shown.frameRate);
+            }
 
             const auto overlayRows = OverlayRows(overlayType);
             std::array<bool, OverlayRow_COUNT> rowShown {};
@@ -3825,8 +3892,9 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
             ImGui::SetWindowFontScale(menuResScale * 2.0f);
 
         ImGui::PushTextWrapPos(0.0f);
+        const auto customName = currentFeature->DisplayName();
         ImGui::Text("%s active, but currently not used by the game\nPlease load into the game",
-                    currentFeature->Name().c_str());
+                    customName.empty() ? currentFeature->Name().c_str() : customName.c_str());
         ImGui::PopTextWrapPos();
 
         if (config->UseHQFont.value_or_default())
@@ -4057,19 +4125,59 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ImGui::Spacing();
 
             const int ffxIndex = upscalerIndex.value_or_default();
-            auto currentName =
-                ffxIndex >= 0 && ffxIndex < versions->names.size() ? StrFmt("FSR %s", versions->names[ffxIndex]) : "";
+
+            // WrongGPU edition: WrongGPU's model entries must be where misc/wg_model_entries.h says (the index this box
+            // stores is a position in this list); a mismatch is logged once per list
+            static const void* checkedList = nullptr;
+            if (checkedList != versions)
+            {
+                checkedList = versions;
+                if (!wronggpu_edition::ListOrderMatches(versions->names))
+                    LOG_WARN(
+                        "WrongGPU: the version list's model entries are not in the order wg_model_entries.h defines");
+            }
+
+            // A custom upscaler's versions carry its own names (no "FSR " in front) and the box carries its name
+            const char* prefix = customName.empty() ? "FSR " : "";
+            auto currentName = ffxIndex >= 0 && ffxIndex < versions->names.size()
+                                   ? StrFmt("%s%s", prefix, versions->names[ffxIndex])
+                                   : "";
+            const auto comboLabel = customName.empty() ? std::string("FFX Upscaler") : customName + "##FfxVersions";
 
             ImGui::PushItemWidth(150.0f * menuResScale);
 
-            if (ImGui::BeginCombo("FFX Upscaler", currentName.c_str()))
+            if (ImGui::BeginCombo(comboLabel.c_str(), currentName.c_str()))
             {
                 for (auto n : FfxVersionsNewestFirst(*versions))
                 {
-                    if (ImGui::Selectable(StrFmt("FSR %s##%d", versions->names[n], n).c_str(), ffxIndex == n) &&
-                        ffxIndex != n)
+                    if (!ImGui::Selectable(StrFmt("%s%s##%d", prefix, versions->names[n], n).c_str(), ffxIndex == n))
+                        continue;
+
+                    // WrongGPU edition: the selection goes to the upscaler's dll first (NotifyHostSelected), then
+                    // OnVersionSelected decides (misc/WrongGpuHostEvent.h): 1 recreate, also when the entry was already
+                    // selected (the model that ran may have been chosen elsewhere: WrongGPU's launcher or menu plugin);
+                    // not saved: nothing changes, not even the index; 0: as before, a new entry recreates the upscaler.
+                    HMODULE module = customUpscaler != nullptr ? customUpscaler->module.dll
+                                     : state.api == API::DX12 || currentBackend == Upscaler::FFX_on12
+                                         ? FfxApiProxy::UpscalerModule(versions->ids[n])
+                                         : nullptr;
+                    const auto action =
+                        wronggpu_edition::OnVersionSelected(ffxIndex, n, NotifyHostSelected(module, versions->ids[n]));
+
+                    if (action.notSaved)
                     {
+                        ImGuiToast notification { ImGuiToastType::Warning, 10000 };
+                        notification.setTitle("WrongGPU model choice");
+                        notification.setContent(
+                            "Not saved, try again. The model that runs did not change. See WrongGPU's log.");
+                        ImGui::InsertNotification(notification);
+                    }
+
+                    if (action.setIndex)
                         upscalerIndex = n;
+
+                    if (action.recreate)
+                    {
                         state.newBackend = SameBackend(currentBackend);
                         MARK_ALL_BACKENDS_CHANGED();
                     }
@@ -4080,12 +4188,17 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
 
             ImGui::PopItemWidth();
 
-            ShowTooltip("List of upscalers reported by FFX SDK");
+            ShowTooltip(customName.empty() ? "List of upscalers reported by FFX SDK"
+                                           : "List of versions reported by the custom upscaler");
         }
 
         auto majorFsrVersion = currentFeature->Version().major;
 
-        if (majorFsrVersion >= 4)
+        // FSR's own settings (FSR 4 color space / presets / models, debug view, FSR 3.1 presets, FSR 3 tuning) are for
+        // AMD's upscalers; a custom upscaler is not FSR, whatever version its names parse as
+        const bool fsrPanels = customName.empty();
+
+        if (fsrPanels && majorFsrVersion >= 4)
         {
             ImGui::Spacing();
 
@@ -4230,7 +4343,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             }
         }
 
-        if (majorFsrVersion >= 3)
+        if (fsrPanels && majorFsrVersion >= 3)
         {
             ImGui::Spacing();
 
@@ -4274,7 +4387,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             }
         }
 
-        if (currentFeature->Version() >= feature_version { 3, 1, 1 } &&
+        if (fsrPanels && currentFeature->Version() >= feature_version { 3, 1, 1 } &&
             currentFeature->Version() < feature_version { 4, 0, 0 })
         {
             ImGui::Spacing();
@@ -4707,6 +4820,24 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
     auto config = ctx.config;
     auto& menuResScale = ctx.menuResScale;
     auto& primaryGpu = *ctx.primaryGpu;
+
+    const auto& external = ctx.pluginFrameGen;
+    if (!external.name.empty())
+    {
+        SectionTitle("Frame Generation");
+        ImGui::Text("FG Input: %s", external.input.empty() ? "External" : external.input.c_str());
+        ImGui::Text("FG Output: %s", external.name.c_str());
+        if (!external.text.empty())
+            ShowTooltip(external.text.c_str());
+        if (InputCommon::is_antilag2_pacing_suspended())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("FSR Anti-Lag 2.0 pacing is paused while %s is generating.", external.name.c_str());
+            ImGui::PopStyleColor();
+        }
+        ImGui::TextDisabled("Restart the game to change the FG provider.");
+        return;
+    }
 
     /// FG INPUTS
 
@@ -5618,6 +5749,9 @@ void MenuCommon::RenderFGModeSlider(RenderMenuContext& ctx, const char* label, i
 
 void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 {
+    if (!ctx.pluginFrameGen.name.empty())
+        return;
+
     auto& state = ctx.state;
     auto config = ctx.config;
     auto& currentFeature = ctx.currentFeature;
@@ -7492,11 +7626,16 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
 
         static std::string currentMethod {};
         const LowLatencyMode activeOutput = InputCommon::active_output();
+        const bool al2PausedForExternalFg = InputCommon::is_antilag2_pacing_suspended();
 
         // The Reflex output limits through the driver's Reflex
         if (state.reflexLimitsFps)
         {
             currentMethod = "Reflex";
+        }
+        else if (al2PausedForExternalFg)
+        {
+            currentMethod = "FSR Anti-Lag 2.0 (Paused)";
         }
         else if (InputCommon::can_limit_fps())
         {
@@ -7544,6 +7683,18 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
 
         float fpsSliderMax = (float) std::max(200, refreshRate);
         ImGui::SliderFloat("FPS Limit", &_limitFps, 0, fpsSliderMax, "%.0f");
+
+        if (al2PausedForExternalFg)
+        {
+            const char* fgName =
+                ctx.pluginFrameGen.name.empty() ? "External frame generation" : ctx.pluginFrameGen.name.c_str();
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("%s is generating. FSR Anti-Lag 2.0 pacing and FPS limiting are paused.", fgName);
+            ImGui::PopStyleColor();
+        }
+        else if (ctx.pluginFrameGen.generating && !state.reflexLimitsFps && !InputCommon::can_limit_fps())
+            ImGui::TextDisabled("%s is pacing the output. OptiScaler's fallback FPS limit is paused.",
+                                ctx.pluginFrameGen.name.c_str());
 
         if (ImGui::Button("Apply Limit"))
         {
@@ -7635,6 +7786,9 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
     LowLatencyInput activeInput {};
     LowLatencyMode activeOutput {};
+    const auto al2PacingState = InputCommon::antilag2_pacing_state();
+    const bool al2PausedForExternalFg = al2PacingState != AntiLag2PacingState::Active;
+    const auto al2Counters = InputCommon::antilag2_pacing_counters();
 
     if (ImGui::BeginTable("lowLatencyActive", 2, ImGuiTableFlags_SizingStretchSame))
     {
@@ -7642,11 +7796,22 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
         ImGui::TableNextColumn();
 
-        ImGui::Text("Active input: %s", GetMenuOptionLabel(lowLatencyInput, activeInput).c_str());
+        ImGui::TextWrapped("Active input: %s", GetMenuOptionLabel(lowLatencyInput, activeInput).c_str());
 
         ImGui::TableNextColumn();
 
-        ImGui::Text("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
+        if (al2PausedForExternalFg)
+        {
+            ImGui::TextWrapped("Active output: %s (Paused: %llu/%llu%s)",
+                               GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str(),
+                               static_cast<unsigned long long>(al2Counters.suspensions),
+                               static_cast<unsigned long long>(al2Counters.resumes),
+                               al2Counters.driverFailures > 0 ? ", err" : "");
+        }
+        else
+        {
+            ImGui::TextWrapped("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
+        }
 
         ImGui::EndTable();
     }
@@ -7780,6 +7945,27 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
             config->LowLatencyOutput = selectedOutput;
 
         ImGui::EndTable();
+    }
+
+    if (al2PausedForExternalFg)
+    {
+        const auto notice = FormatAntiLag2PausedNotice(al2PacingState, ctx.pluginFrameGen.generating,
+                                                       ctx.pluginFrameGen.name.c_str(), al2Counters);
+        if (!notice.empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("%s", notice.c_str());
+            ImGui::PopStyleColor();
+        }
+    }
+    else if (activeOutput == LowLatencyMode::AntiLag2 && al2Counters.driverFailures > 0)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+        ImGui::TextWrapped("FSR Anti-Lag 2.0 driver update failures: %llu (suspensions: %llu, resumes: %llu).",
+                           static_cast<unsigned long long>(al2Counters.driverFailures),
+                           static_cast<unsigned long long>(al2Counters.suspensions),
+                           static_cast<unsigned long long>(al2Counters.resumes));
+        ImGui::PopStyleColor();
     }
 
     if (InputCommon::xefg_output_change_pending())
@@ -10323,13 +10509,17 @@ void MenuCommon::RenderStatusInfo(RenderMenuContext& ctx)
             }
 
             auto fgInput = state.activeFgInput;
-            if (fgInput != FGInput::NoFG)
+            if (!ctx.pluginFrameGen.name.empty())
+                pair("FG Input", ctx.pluginFrameGen.input.empty() ? "External" : ctx.pluginFrameGen.input);
+            else if (fgInput != FGInput::NoFG)
                 pair("FG Input", EnumToCode(fgInput));
             else
                 pair("FG Input", "Off", true);
 
             auto fgOutput = state.activeFgOutput;
-            if (fgOutput != FGOutput::NoFG)
+            if (!ctx.pluginFrameGen.name.empty())
+                pair("FG Output", ctx.pluginFrameGen.name);
+            else if (fgOutput != FGOutput::NoFG)
                 pair("FG Output", EnumToCode(fgOutput));
             else
                 pair("FG Output", "Off", true);
@@ -10464,7 +10654,12 @@ const MenuCommon::MenuBox* MenuCommon::GetMenuBoxes(size_t& count)
         { "magnifier", "Upscaling", "Magnifier",
           [](RenderMenuContext& c) { if (IsUpscalerActive(c.currentFeature)) RenderCard(c, RenderMagnifierSettings); } },
 
-        { "fg_selection", "Frame Gen", "Frame Generation", [](RenderMenuContext& c) { RenderCard(c, RenderFrameGenerationSelection); } },
+        { "fg_selection", "Frame Gen", "Frame Generation", [](RenderMenuContext& c) {
+            RenderCard(c, [](RenderMenuContext& card) {
+                RenderFrameGenerationSelection(card);
+                PluginApi::DrawFrameGenSections(card.menuResScale, toneMapColor);
+            });
+        } },
         { "fg_fsrfg", "Frame Gen", "FSR FG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
         { "fg_xefg", "Frame Gen", "XeFG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
         { "fg_dlssg", "Frame Gen", "DLSSG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
@@ -10550,7 +10745,8 @@ void MenuCommon::RenderCustomTab(RenderMenuContext& ctx)
     size_t count = 0;
     const MenuBox* boxes = GetMenuBoxes(count);
 
-    bool anyPinned = false;
+    // Cards of plugins come first and are always shown (a plugin's own upscaler settings, for example)
+    bool anyPinned = PluginApi::DrawCustomCards(ctx.menuResScale, toneMapColor);
     const float startY = ImGui::GetCursorPosY();
 
     for (size_t i = 0; i < count; i++)
@@ -10562,11 +10758,12 @@ void MenuCommon::RenderCustomTab(RenderMenuContext& ctx)
 
         ImGui::PushID(boxes[i].id);
 
-        // Explains why the upscaler settings are missing, the Upscaling tab draws it above its boxes
+        // Explains why the upscaler settings are missing, the Upscaling tab draws it above its boxes. Not while a
+        // plugin runs its own upscaler: the game is using one, just not one of OptiScaler's.
         if (strcmp(boxes[i].id, "upscaler") == 0)
         {
             auto feature = ctx.currentFeature;
-            if (feature == nullptr || !feature->IsInited() || feature->IsFrozen())
+            if ((feature == nullptr || !feature->IsInited() || feature->IsFrozen()) && !PluginUpscaler(feature))
                 RenderCard(ctx, RenderUpscalerStateMessage);
         }
 
@@ -10824,7 +11021,9 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
 
         ImGui::TextDisabled("SR");
         ImGui::SameLine(0.0f, 8.0f * menuResScale);
-        if (currentFeature == nullptr || !currentFeature->IsInited())
+        if (std::string pluginName; PluginUpscaler(currentFeature, &pluginName))
+            ImGui::TextColored(StatusOk(), "%s", pluginName.c_str());
+        else if (currentFeature == nullptr || !currentFeature->IsInited())
             ImGui::TextDisabled("None");
         else if (currentFeature->IsFrozen())
             ImGui::TextColored(StatusWarn(), "Idle");
@@ -10833,7 +11032,7 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
             const float renderWidth = (float) currentFeature->RenderWidth();
             const float upscaleRatio = renderWidth > 0.0f ? (float) currentFeature->TargetWidth() / renderWidth : 0.0f;
 
-            ImGui::TextColored(StatusOk(), "%s (%.2f)", currentFeature->ShortName().c_str(), upscaleRatio);
+            ImGui::TextColored(StatusOk(), "%s (%.2f)", currentFeature->ShownShortName().c_str(), upscaleRatio);
         }
 
         ImGui::TextDisabled("FG");
@@ -10844,7 +11043,17 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
         // Flip Meter calls the replacement itself and counts its own frames
         const FGNvngxReplacement activeNvngxFg = state.activeFgNvngx;
 
-        if (activeNvngxFg != FGNvngxReplacement::None && state.activeFgOutput != FGOutput::FlipMeter)
+        if (!ctx.pluginFrameGen.name.empty())
+        {
+            const auto& report = ctx.pluginFrameGen;
+            const auto color = report.generating ? StatusOk()
+                               : report.state == "Real only" ? StatusWarn()
+                                                            : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+            ImGui::TextColored(color, "%s %s", report.name.c_str(), report.state.c_str());
+            if (!ctx.pluginFrameGen.text.empty())
+                ShowTooltip(ctx.pluginFrameGen.text.c_str());
+        }
+        else if (activeNvngxFg != FGNvngxReplacement::None && state.activeFgOutput != FGOutput::FlipMeter)
         {
             const std::string nvngxName = NvngxFgName(state);
             const int detectedCount = state.DlssgDetectedInterpolationCount();
@@ -11001,10 +11210,14 @@ void MenuCommon::RenderUpscalerTimeGraph(RenderMenuContext& ctx)
     auto& menuResScale = ctx.menuResScale;
     auto& averageUpscalerFT = ctx.averageUpscalerFT;
 
-    if (!IsUpscalerActive(currentFeature))
+    float pluginTime = 0.0f;
+    const bool pluginUpscaler = PluginUpscaler(currentFeature, nullptr, &pluginTime);
+
+    if (!IsUpscalerActive(currentFeature) && !pluginUpscaler)
         return;
 
-    ImGui::Text("Upscaler GPU time: %.2fms (avg: %.2fms)", state.upscaleTimes.back(), averageUpscalerFT);
+    ImGui::Text("Upscaler GPU time: %.2fms (avg: %.2fms)",
+                pluginUpscaler ? pluginTime : state.upscaleTimes.back(), averageUpscalerFT);
 
     PlotLinesWithRange(
         "##UpscalerTime",

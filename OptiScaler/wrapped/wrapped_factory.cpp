@@ -2,6 +2,7 @@
 #include "wrapped_factory.h"
 
 #include <hooks/DxgiFactory_WrappedCalls.h>
+#include <plugins/PluginApi.h>
 
 #include <DllNames.h>
 #include <detours/detours.h>
@@ -439,6 +440,7 @@ HRESULT __stdcall WrappedIDXGIFactory7::CreateSwapChainForComposition(IUnknown* 
     if (_real2 == nullptr)
         return E_NOTIMPL;
 
+    PluginApi::NoteSwapChainCreation();
     return _real2->CreateSwapChainForComposition(pDevice, pDesc, pRestrictToOutput, ppSwapChain);
 }
 

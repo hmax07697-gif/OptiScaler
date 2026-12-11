@@ -48,13 +48,52 @@ extern "C"
 {
 #endif
 
-#define OPTI_PLUGIN_API_VERSION 3
+#define OPTI_PLUGIN_API_VERSION 8 // 1-3: upstream OptiScaler, 4-8: WrongGPU edition (its former versions 2-6)
 
     // Handle of the calling plugin, given to OptiPluginInit
     typedef struct OptiPlugin OptiPlugin;
 
     // Called every frame while the tab is selected and the menu is open
     typedef void (*OptiDrawTabFn)(void* userData);
+
+    // A Streamline interposer function the plugin handles (RegisterStreamlineRoutes)
+    typedef struct OptiStreamlineRoute
+    {
+        const char* exportName; // the function's export name in the interposer
+        void* handler;          // called instead of the function, same signature
+        void** next;            // receives the function to call to continue, NULL while not installed
+    } OptiStreamlineRoute;
+
+    // OptiScaler hooked a Streamline interposer module (file version major.minor.patch)
+    typedef void (*OptiStreamlineHookedFn)(void* interposerModule, uint32_t major, uint32_t minor, uint32_t patch,
+                                           void* userData);
+
+    // Read access to the game's NGX parameter block for one call (RegisterNgxRayReconstruction). Keys are the
+    // block's own key strings. Each getter returns false when the key is not set (the output is left unchanged).
+    typedef struct OptiNgxParams
+    {
+        void* block; // the game's parameter block, opaque
+        bool (*getResource)(void* block, const char* key, void** resource); // ID3D12Resource* (DX12)
+        bool (*getPointer)(void* block, const char* key, void** value);     // plain pointer values (matrices etc.)
+        bool (*getUInt)(void* block, const char* key, uint32_t* value);
+        bool (*getInt)(void* block, const char* key, int32_t* value);
+        bool (*getFloat)(void* block, const char* key, float* value);
+    } OptiNgxParams;
+
+    // A plugin that provides ray reconstruction to games calling NGX directly (DX12). Calls arrive on the game's
+    // thread inside its NGX call; the command list is the game's own (record into it, do not close or execute it).
+    typedef struct OptiNgxRayReconstruction
+    {
+        uint32_t size;  // sizeof(OptiNgxRayReconstruction)
+        void* userData; // passed back to every function
+        // The game creates the ray reconstruction feature. Return false to refuse (the game sees a failure).
+        bool (*create)(void* userData, void* d3d12Device, void* commandList, const OptiNgxParams* params,
+                       void** context);
+        // One evaluation: read the inputs from params, record the work into commandList, write the output resource.
+        bool (*evaluate)(void* userData, void* context, void* commandList, const OptiNgxParams* params);
+        // The game released the feature (or OptiScaler shuts down).
+        void (*release)(void* userData, void* context);
+    } OptiNgxRayReconstruction;
 
     typedef enum OptiLogLevel
     {
@@ -180,6 +219,69 @@ extern "C"
         bool (*RegisterProvider)(OptiPlugin* plugin, const char* name, OptiProviderKind kind, OptiGetProcFn getProc,
                                  void* userData);
 
+        // WrongGPU edition, version 4 ---------------------------------------------------------------------------------------
+
+        // Adds a card at the top of the Custom tab (the tab the menu opens on), shown whatever state the
+        // upscaler is in. The callback draws the card's content, OptiScaler draws the card with its title.
+        bool (*RegisterCustomCard)(OptiPlugin* plugin, const char* title, OptiDrawTabFn draw, void* userData);
+        // An upscaler the plugin runs itself, outside of OptiScaler's upscalers (ray reconstruction for example):
+        // its name and the GPU time of its last frame in ms. Shown in the FPS overlay and the menu while none of
+        // OptiScaler's own upscalers is in use. Call it once per frame from any thread; a name that isn't reported
+        // for half a second is no longer shown.
+        void (*ReportUpscaler)(OptiPlugin* plugin, const char* name, float gpuTimeMs);
+
+        // WrongGPU edition, version 5 ---------------------------------------------------------------------------------------
+
+        // Streamline functions a plugin handles itself (a plugin that provides a Streamline feature, ray
+        // reconstruction for example). Each route names a function of the game's Streamline 2.x interposer by its
+        // export name; OptiScaler installs the plugin's handler in front of that function right after it hooks the
+        // interposer (at once when the interposer is already hooked) and stores in *next the
+        // function to call to continue (OptiScaler's own handling, if any, then Streamline). *next is NULL while
+        // the route is not installed. The routes are removed when OptiScaler unhooks the interposer and installed
+        // again on the next one. The route array is copied; next must stay valid for the lifetime of the process.
+        // Returns false if a route is invalid (nothing is kept) or the plugin already registered routes.
+        bool (*RegisterStreamlineRoutes)(OptiPlugin* plugin, const OptiStreamlineRoute* routes, uint32_t count);
+        // Called each time OptiScaler hooked a Streamline 2.x interposer (module handle and its file version), before
+        // the routes are installed, and at once if one is already hooked. A plugin that supports only some
+        // Streamline versions registers its routes from this callback.
+        bool (*SetStreamlineCallback)(OptiPlugin* plugin, OptiStreamlineHookedFn hooked, void* userData);
+
+        // WrongGPU edition, version 6 ---------------------------------------------------------------------------------------
+
+        // Ray reconstruction for games that call NGX directly (Unreal Engine's DLSS plugin, Nixxes ports): while a
+        // provider is registered, OptiScaler reports ray reconstruction as available in the capability parameters and
+        // sends the DX12 ray reconstruction feature's create / evaluate / release to it instead of its own handling.
+        // The structure is copied. One provider per process; returns false if one is already registered.
+        bool (*RegisterNgxRayReconstruction)(OptiPlugin* plugin, const OptiNgxRayReconstruction* provider);
+
+        // WrongGPU edition, version 7 ---------------------------------------------------------------------------------------
+
+        // Work a plugin records into the game's own command list outside of OptiScaler's upscaler calls (a feature
+        // it runs from a Streamline route, for example). Call Begin before the first command and End after the last
+        // one, on the game's thread, always as a pair. In between OptiScaler does not record the list's bound state
+        // as the game's; End puts back the game's root signatures (RestoreComputeSignature /
+        // RestoreGraphicSignature) and, with ExtendedStateRestore, also its root arguments, descriptor heaps and
+        // pipeline state, as the game last bound them. Games that do not rebind their state after such a call then
+        // keep working. commandList is the native ID3D12GraphicsCommandList*. Pairs may nest; only the outermost
+        // pair restores.
+        void (*BeginExternalCommandListWork)(OptiPlugin* plugin, void* commandList);
+        void (*EndExternalCommandListWork)(OptiPlugin* plugin, void* commandList);
+
+        // WrongGPU edition, version 8 ---------------------------------------------------------------------------------------
+
+        // Claims the host's FG output for this plugin. Repeat to update the status and output/base display rates
+        // (frames/second, 0 if unknown). Passing a null or empty name releases the plugin's claim and clears its
+        // report. Strings are copied; state is the short sidebar label, text is the detailed status, input is the
+        // game's FG interface name (may be null). Returns false if the output is owned by another plugin, native FG
+        // already reserved it, or swap-chain creation already began. A plugin must obtain the claim before installing
+        // FG hooks. Ownership lasts until the plugin releases it or the process exits (the host also releases it if
+        // OptiPluginInit fails or returns false). Active status and rates expire if updates stop. Call from any thread.
+        bool (*ReportFrameGeneration)(OptiPlugin* plugin, const char* name, const char* state, const char* text,
+                                      const char* input, float displayedFps, float baseFps, bool generating);
+
+        // Draws with the usual plugin widgets below the input/output rows of the Frame Gen tab, whether or not the
+        // plugin owns the FG output. One callback per plugin. The callback draws its content inside the host card.
+        bool (*RegisterFrameGenSection)(OptiPlugin* plugin, OptiDrawTabFn draw, void* userData);
     } OptiPluginApi;
 
 // True when the running OptiScaler has the given field of OptiPluginApi
@@ -190,6 +292,11 @@ extern "C"
     typedef bool (*PFN_OptiPluginInit)(const OptiPluginApi* api, OptiPlugin* plugin);
 
 #define OPTI_PLUGIN_INIT_NAME "OptiPluginInit"
+
+    // Optional version 8 export (WrongGPU edition). The host calls this before InitializeASI so a plugin can defer hook installation until
+    // OptiPluginInit provides the API and it can claim exclusive ownership. Do not install hooks in this callback.
+    typedef void (*PFN_OptiPluginPrepareASI)(void);
+#define OPTI_PLUGIN_PREPARE_ASI_NAME "OptiPluginPrepareASI"
 
 #ifdef __cplusplus
 }

@@ -2,6 +2,9 @@
 
 #include "low_latency_tech.h"
 
+#include <atomic>
+#include <plugins/ExternalFrameGeneration.h>
+
 #include <ffx_antilag2_dx12.h>
 #include <ffx_antilag2_dx11.h>
 
@@ -15,16 +18,17 @@ class AntiLag2 : public LowLatencyTech
     std::mutex amdxc64_load_mutex;
     uint64_t amdxc64_load_times = 0;
 
-    uint32_t minimum_interval_us = 0;
+    std::atomic<uint32_t> minimum_interval_us { 0 };
+    std::atomic<bool> al2_low_latency_enabled { false };
+    std::atomic<ForceReflex> al2_low_latency_override { ForceReflex::InGame };
 
-    uint64_t last_sleep_framecount = 0;
-    uint64_t simulation_framecount = 0;
-    const uint64_t call_spot_switch_threshold = 20;
+    AntiLag2ExternalFgPacingController pacing_controller {};
 
     uint64_t previous_oob_frame_id = INVALID_ID;
     bool previous_interpolated = false;
 
-    HRESULT al2_sleep();
+    unsigned int desired_max_fps() const;
+    HRESULT execute_pacing_plan(const AntiLag2ExternalFgPacingController::SleepPlan& plan, uint64_t nowMs);
 
   public:
     AntiLag2() : LowLatencyTech() {}
@@ -38,15 +42,20 @@ class AntiLag2 : public LowLatencyTech
     void set_fg_type(bool interpolated, uint64_t frame_id) override;
     void set_low_latency_override(ForceReflex low_latency_override) override
     {
-        this->low_latency_override = low_latency_override;
+        al2_low_latency_override.store(low_latency_override, std::memory_order_release);
     };
     void set_effective_fg_state(bool effective_fg_state) override { this->effective_fg_state = effective_fg_state; };
 
     bool is_enabled() override
     {
-        return low_latency_override != ForceReflex::InGame ? low_latency_override == ForceReflex::ForceEnable
-                                                           : low_latency_enabled;
+        const auto overrideMode = al2_low_latency_override.load(std::memory_order_acquire);
+        return overrideMode != ForceReflex::InGame ? overrideMode == ForceReflex::ForceEnable
+                                                   : al2_low_latency_enabled.load(std::memory_order_acquire);
     };
+
+    bool is_pacing_suspended() const { return pacing_controller.IsSuspended(); }
+    AntiLag2PacingState pacing_state() const { return pacing_controller.PacingState(); }
+    AntiLag2PacingCounters pacing_counters() const { return pacing_controller.Counters(); }
 
     void get_sleep_status(SleepParams* sleep_params) override;
     void set_sleep_mode(SleepMode* sleep_mode) override;

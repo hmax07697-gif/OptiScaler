@@ -501,18 +501,18 @@ void* ReflexHooks::getHookedReflex(unsigned int InterfaceId)
 }
 
 // For updating information about Reflex hooks
-void ReflexHooks::update(bool fgActive, bool isVulkan)
+void ReflexHooks::update(bool fgActive, bool isVulkan, ExternalFrameGenerationActivity externalFg)
 {
     // We can still use just the markers to limit the fps with Reflex disabled
     // But need to fallback in case a game stops sending them for some reason
-    _updatesWithoutMarker++;
+    const auto updatesWithoutMarker = ++_updatesWithoutMarker;
 
     State::Instance().reflexShowWarning = false;
 
     // The game's D3D Reflex only reaches the driver through the Reflex output
     bool reflexOutput = InputCommon::active_output() == LowLatencyMode::Reflex;
 
-    if (_updatesWithoutMarker > 20 || !_inited)
+    if (updatesWithoutMarker > 20 * externalFg.PresentsPerBase() || !_inited)
     {
         State::Instance().reflexLimitsFps = false;
         return;
@@ -555,7 +555,7 @@ void ReflexHooks::update(bool fgActive, bool isVulkan)
         return;
 
     // The FPS limit, or XeFG's Dynamic MFG target while it runs as a cap
-    float currentFps = FrameLimit::targetFps();
+    float currentFps = FrameLimit::targetFps() / static_cast<float>(externalFg.outputPerBase);
     static uint8_t lastFgNumFramesToGenerate = 0;
 
     if (lastFgNumFramesToGenerate != _FgNumFramesToGenerate)
