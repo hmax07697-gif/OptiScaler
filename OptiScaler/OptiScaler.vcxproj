@@ -289,6 +289,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="low_latency\input\input_antilag_vk.h" />
     <ClInclude Include="low_latency\input\input_xell.h" />
     <ClInclude Include="low_latency\input\input_antilag2.h" />
+    <ClInclude Include="framegen\reprojection\AsyncPresenter_Dx12.h" />
     <ClInclude Include="framegen\reprojection\Reprojection_Dx12.h" />
     <ClInclude Include="framegen\flipmeter\FlipMeterFG_Dx12.h" />
     <ClInclude Include="framegen\flipmeter\FlipMeterFG_Vk.h" />
@@ -691,6 +692,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="low_latency\input\input_antilag_vk.cpp" />
     <ClCompile Include="low_latency\input\input_xell.cpp" />
     <ClCompile Include="low_latency\input\input_antilag2.cpp" />
+    <ClCompile Include="framegen\reprojection\AsyncPresenter_Dx12.cpp" />
     <ClCompile Include="framegen\reprojection\Reprojection_Dx12.cpp" />
     <ClCompile Include="framegen\flipmeter\FlipMeterFG_Dx12.cpp" />
     <ClCompile Include="framegen\flipmeter\FlipMeterFG_Vk.cpp" />

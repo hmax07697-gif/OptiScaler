@@ -29,6 +29,10 @@ void Reprojection_Dx12::ReleaseObjects()
 
     ReleaseFences();
 
+    // Its thread uses _reproject, it goes first
+    _async.reset();
+    _asyncSlot = -1;
+
     _cameraGate.reset();
     _renderUI.reset();
     _hudlessCompare.reset();
@@ -204,6 +208,7 @@ void Reprojection_Dx12::EvaluateState(ID3D12Device* device, FG_Constants& fgCons
         Deactivate();
         ReleaseResourceCopies();
         _cameraGate.reset();
+        _async.reset();
         _reproject.reset();
     }
 
@@ -227,6 +232,10 @@ void Reprojection_Dx12::EvaluateState(ID3D12Device* device, FG_Constants& fgCons
 
 std::optional<double> Reprojection_Dx12::ReadGpuTime(void* commandQueue)
 {
+    // The presenter thread records the timestamps on a queue of its own
+    if (_async != nullptr)
+        return std::nullopt;
+
     // In the future we might not be able to use this provided commandQueue
     if (_reproject && _reproject->IsInit() && commandQueue)
     {
@@ -246,6 +255,11 @@ bool Reprojection_Dx12::Present()
     _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
 
     _reprojectionActive = IsActive();
+
+    const bool async = Config::Instance()->ReprojectionAsync.value_or_default();
+
+    if (!async && _async != nullptr)
+        _async.reset();
 
     // 1. Dispatch custom UI and Hudless shaders
     if (Config::Instance()->FGDrawUIOverFG.value_or_default())
@@ -285,10 +299,12 @@ bool Reprojection_Dx12::Present()
 
                 ReprojectionParams params {};
 
+                std::unique_lock reprojectLock(_reprojectMutex);
+
                 // The GPU waits for the camera of the next frame, not this present
                 bool cameraHeld = false;
 
-                if (_reproject->WantsGameCamera())
+                if (!async && _reproject->WantsGameCamera())
                 {
                     if (_cameraGate == nullptr)
                         _cameraGate = std::make_unique<CameraGate_Dx12>(_device);
@@ -328,13 +344,41 @@ bool Reprojection_Dx12::Present()
                     }
                 }
 
+                // Without the late latch every refresh would show the same picture
+                if (async)
+                    data.lateLatch = true;
+
                 _reproject->FilloutStruct(data, params);
                 CameraScan::OnReprojectionFrame(_reproject->WantsGameCamera(), _reproject->NewerCameraReliable());
-                _reproject->Dispatch((IDXGISwapChain3*) _swapChain, commandList, params, hudless->GetResource(),
-                                     hudless->state, depth->GetResource(), depth->state, velocityResource,
-                                     velocityState);
-
                 _reprojectionActive = !_reproject->IsBypassed();
+
+                if (async)
+                {
+                    AsyncPresenter_Dx12::Source images[AsyncPresenter_Dx12::ImageCount] {};
+                    images[AsyncPresenter_Dx12::Hudless] = { hudless->GetResource(), hudless->state };
+                    images[AsyncPresenter_Dx12::Depth] = { depth->GetResource(), depth->state };
+
+                    if (velocityResource)
+                        images[AsyncPresenter_Dx12::Velocity] = { velocityResource, velocityState };
+
+                    reprojectLock.unlock();
+
+                    if (!CaptureAsync(commandList, images))
+                        _reprojectionActive = false;
+
+                    if (_asyncSlot >= 0)
+                    {
+                        _asyncParams[_asyncSlot] = params;
+                        _asyncWarp[_asyncSlot] = _reprojectionActive;
+                    }
+                }
+                else
+                {
+                    _reproject->Dispatch((IDXGISwapChain3*) _swapChain, commandList, params, hudless->GetResource(),
+                                         hudless->state, depth->GetResource(), depth->state, velocityResource,
+                                         velocityState);
+                    _reprojectionActive = !_reproject->IsBypassed();
+                }
             }
         }
     }
@@ -351,9 +395,81 @@ bool Reprojection_Dx12::Present()
 
     SubmitSCCommandList(fIndex);
 
+    if (_async != nullptr && _asyncSlot >= 0)
+        _async->Publish(_gameCommandQueue, _asyncSlot);
+
+    _asyncSlot = -1;
+
     // Returning false usually means "I didn't present, the caller still needs to call original Present",
     // which aligns with standard pass-through logic if you are purely injecting shaders before Present.
     return false;
+}
+
+// Copies the frame for the presenter. The back buffer has the UI and OptiScaler's menu on it
+bool Reprojection_Dx12::CaptureAsync(ID3D12GraphicsCommandList* cmdList,
+                                     const AsyncPresenter_Dx12::Source (&images)[AsyncPresenter_Dx12::ImageCount])
+{
+    auto swapChain = static_cast<ReprojectionDXGISwapChain*>(_swapChain);
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> backBuffer;
+
+    if (swapChain->GetBuffer(swapChain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backBuffer)) != S_OK)
+        return false;
+
+    if (_async == nullptr)
+    {
+        _async = std::make_unique<AsyncPresenter_Dx12>(
+            _device, _hwnd,
+            [this](ID3D12GraphicsCommandList* list, const AsyncPresenter_Dx12::Frame& frame, bool newFrame)
+            { return WarpAsync(list, frame, newFrame); });
+    }
+
+    AsyncPresenter_Dx12::Source all[AsyncPresenter_Dx12::ImageCount] {};
+    std::copy(std::begin(images), std::end(images), std::begin(all));
+    all[AsyncPresenter_Dx12::Color] = { backBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT };
+
+    _asyncSlot = _async->Capture(_gameCommandQueue, cmdList, all, swapChain->ColorSpace());
+    return _asyncSlot >= 0;
+}
+
+// Presenter thread, once per refresh. A new frame is prepared once, later refreshes only latch the newest mouse
+// movement since that frame's simulation and warp it again
+ID3D12Resource* Reprojection_Dx12::WarpAsync(ID3D12GraphicsCommandList* cmdList,
+                                             const AsyncPresenter_Dx12::Frame& frame, bool newFrame)
+{
+    using Presenter = AsyncPresenter_Dx12;
+
+    std::lock_guard lock(_reprojectMutex);
+
+    auto color = frame.images[Presenter::Color];
+    auto hudless = frame.images[Presenter::Hudless];
+    auto depth = frame.images[Presenter::Depth];
+    auto velocity = frame.images[Presenter::Velocity];
+    auto& params = _asyncParams[frame.slot];
+
+    if (newFrame)
+        _asyncPrepared = false;
+
+    if (!_reproject || !_asyncWarp[frame.slot] || !hudless || !depth)
+        return nullptr;
+
+    constexpr auto state = D3D12_RESOURCE_STATE_COMMON;
+    bool latched = false;
+
+    if (!_asyncPrepared)
+    {
+        _asyncPrepared = latched = _reproject->PrepareSet(cmdList, params, color, state, hudless, state, depth, state,
+                                                          velocity, state);
+    }
+    else
+    {
+        latched = _reproject->LatchSet(cmdList, params, color, state, hudless, state, depth, state);
+    }
+
+    if (!latched || !_reproject->WarpReal(cmdList, params, color, state, hudless, state, depth, state))
+        return nullptr;
+
+    return _reproject->GetSetBuffer();
 }
 
 bool Reprojection_Dx12::SetResource(Dx12Resource* inputResource)

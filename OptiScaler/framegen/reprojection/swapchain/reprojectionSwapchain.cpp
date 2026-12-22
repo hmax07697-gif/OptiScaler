@@ -524,7 +524,12 @@ HRESULT STDMETHODCALLTYPE ReprojectionDXGISwapChain::CheckColorSpaceSupport(DXGI
 
 HRESULT STDMETHODCALLTYPE ReprojectionDXGISwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace)
 {
-    return _real3->SetColorSpace1(ColorSpace);
+    auto result = _real3->SetColorSpace1(ColorSpace);
+
+    if (SUCCEEDED(result))
+        _colorSpace = ColorSpace;
+
+    return result;
 }
 
 HRESULT STDMETHODCALLTYPE ReprojectionDXGISwapChain::ResizeBuffers1(UINT BufferCount, UINT Width, UINT Height,

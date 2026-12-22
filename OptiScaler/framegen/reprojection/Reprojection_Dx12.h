@@ -2,10 +2,24 @@
 
 #include <framegen/IFGFeature_Dx12.h>
 #include <shaders/reproject/CameraGate_Dx12.h>
+#include "AsyncPresenter_Dx12.h"
 
 class Reprojection_Dx12 : public virtual IFGFeature_Dx12
 {
     std::unique_ptr<CameraGate_Dx12> _cameraGate;
+
+    // Async warp: the presenter's thread records the warp, so _reproject is shared with it
+    std::unique_ptr<AsyncPresenter_Dx12> _async;
+    std::mutex _reprojectMutex;
+    ReprojectionParams _asyncParams[AsyncPresenter_Dx12::SlotCount] {};
+    bool _asyncWarp[AsyncPresenter_Dx12::SlotCount] {};
+    bool _asyncPrepared = false; // presenter thread only
+    int _asyncSlot = -1;         // captured, published once its list is on the queue
+
+    bool CaptureAsync(ID3D12GraphicsCommandList* cmdList,
+                      const AsyncPresenter_Dx12::Source (&images)[AsyncPresenter_Dx12::ImageCount]);
+    ID3D12Resource* WarpAsync(ID3D12GraphicsCommandList* cmdList, const AsyncPresenter_Dx12::Frame& frame,
+                              bool newFrame);
 
   protected:
     void ReleaseObjects() override final;
@@ -46,7 +60,7 @@ class Reprojection_Dx12 : public virtual IFGFeature_Dx12
 
     Reprojection_Dx12() : IFGFeature_Dx12(), IFGFeature() { _framesToInterpolate = 0; }
 
-    ~Reprojection_Dx12() {};
+    ~Reprojection_Dx12() { _async.reset(); };
 
     // Inherited via IFGFeature_Dx12
     bool SetInterpolatedFrameCount(UINT interpolatedFrameCount) override { return true; };

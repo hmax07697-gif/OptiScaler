@@ -6651,6 +6651,21 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                         "Needs a game that gives a hudless image");
         }
 
+        if (state.activeFgOutput == FGOutput::Reprojection && state.swapchainApi == API::DX12)
+        {
+            bool asyncWarp = config->ReprojectionAsync.value_or_default();
+            if (ImGui::Checkbox("Async warp (experimental)", &asyncWarp))
+                config->ReprojectionAsync = asyncWarp;
+
+            ShowTooltip("Warps the newest frame again on every display refresh,\n"
+                        "so mouse turning moves at the refresh rate.\n\n"
+                        "Use a borderless window, set Follow to Mouse and\n"
+                        "cap the game's frame rate to leave the GPU some room");
+
+            if (asyncWarp && AsyncPresenter_Dx12::PresentRate() > 0.0f)
+                ImGui::Text("Overlay shows %.0f frames per second", AsyncPresenter_Dx12::PresentRate());
+        }
+
         ImGui::Spacing();
 
         const auto reproject = activeReproject;

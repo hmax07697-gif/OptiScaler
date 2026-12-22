@@ -12,6 +12,9 @@ using Microsoft::WRL::ComPtr;
 class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c267") ReprojectionDXGISwapChain final : public IDXGISwapChain4
 {
   public:
+    // What the game set, DXGI_COLOR_SPACE_CUSTOM if it never did
+    DXGI_COLOR_SPACE_TYPE ColorSpace() const { return _colorSpace; }
+
     ReprojectionDXGISwapChain(IDXGISwapChain* real, IUnknown* pDevice, HWND hWnd, UINT flags, bool isUWP);
     virtual ~ReprojectionDXGISwapChain();
 
@@ -89,6 +92,7 @@ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c267") ReprojectionDXGISwap
     LONG _refcount;
     UINT _lastFlags = 0;
 
+    DXGI_COLOR_SPACE_TYPE _colorSpace = DXGI_COLOR_SPACE_CUSTOM;
     IUnknown* _device = nullptr;
 
     HWND _handle = nullptr;

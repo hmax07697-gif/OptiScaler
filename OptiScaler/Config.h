@@ -869,6 +869,7 @@ class Config
     CustomOptional<float> ReprojectionDepthCutoff { 0.1f };
     CustomOptional<uint32_t> ReprojectionCutoffExpand { 1 };
     CustomOptional<bool> ReprojectionLateLatch { true };
+    CustomOptional<bool> ReprojectionAsync { false }; // warp again on every display refresh, DX12
     CustomOptional<bool> ReprojectionDirectionCache { true };
     CustomOptional<bool> ReprojectionParallaxAuto { true };   // estimated from the motion vectors
     CustomOptional<float> ReprojectionParallaxScale { 0.0f }; // when not auto, 0 = rotation only
